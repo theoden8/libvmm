@@ -62,5 +62,7 @@
             platform's PL011 UART the VMM is expecting the ID of the IRQ to be 1.
          -->
         <irq irq="33" id="1" />
+        <!-- The EL1 physical timer, to wake the guest's vCPU when it sleeps on WFI. -->
+        <irq irq="30" id="2" />
     </protection_domain>
 </system>

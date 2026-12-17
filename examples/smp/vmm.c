@@ -52,6 +52,20 @@
 #error Need to define serial interrupt
 #endif
 
+#if defined(BOARD_qemu_virt_aarch64)
+/*
+ * An idle vCPU sleeps on WFI. On QEMU, seL4 lets user level use the EL1
+ * physical timer, which we use to wake the vCPU once its timer is due.
+ */
+#define WAKEUP_TIMER_CH 2
+
+static void wakeup_timer_set(uint64_t counter)
+{
+    asm volatile("msr cntp_cval_el0, %0" ::"r"(counter));
+    asm volatile("msr cntp_ctl_el0, %0; isb" ::"r"(1ul));
+}
+#endif
+
 /* Data for the guest's kernel image. */
 extern char _guest_kernel_image[];
 extern char _guest_kernel_image_end[];
@@ -84,6 +98,13 @@ void init(void)
         return;
     }
 
+#if defined(BOARD_qemu_virt_aarch64)
+    if (!vcpu_idle_init(wakeup_timer_set)) {
+        LOG_VMM_ERR("Failed to initialise sleeping on WFI\n");
+        return;
+    }
+#endif
+
     /* Place all the binaries in the right locations before starting the guest */
     size_t kernel_size = _guest_kernel_image_end - _guest_kernel_image;
     size_t dtb_size = _guest_dtb_image_end - _guest_dtb_image;
@@ -115,6 +136,13 @@ void notified(microkit_channel ch)
         }
         break;
     }
+#if defined(BOARD_qemu_virt_aarch64)
+    case WAKEUP_TIMER_CH:
+        asm volatile("msr cntp_ctl_el0, xzr; isb");
+        microkit_irq_ack(ch);
+        vcpu_idle_poll();
+        break;
+#endif
     default:
         printf("Unexpected channel, ch: 0x%x\n", ch);
     }
