@@ -1,0 +1,186 @@
+/*
+ * Copyright 2026, UNSW
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <microkit.h>
+#include <libvmm/libvmm.h>
+#include <libvmm/arch/x86_64/apic.h>
+
+/*
+ * One guest with two vCPUs, each run by its own VMM. Both VMMs are this
+ * program: vmm0 runs the vCPU with APIC ID 0 and loads and starts the guest,
+ * vmm1 runs the vCPU with APIC ID 1 once the guest starts it with INIT and
+ * Startup IPIs. Both map the same guest RAM. IPIs between them go through a
+ * queue in shared memory and a notification.
+ */
+
+#define GUEST_RAM_SIZE 0x1000000
+
+/* Where the guest's paging structures, GDT and code go. */
+#define GUEST_PML4_GPA 0x1000
+#define GUEST_PDPT_GPA 0x2000
+#define GUEST_PD0_GPA  0x3000 /* 0 to 1 GiB */
+#define GUEST_PD3_GPA  0x4000 /* 3 to 4 GiB, for the local APIC */
+#define GUEST_GDT_GPA  0x5000
+#define GUEST_BSP_GPA  0x8000
+#define GUEST_AP_GPA   0x9000
+
+#define PTE_P  (1ull << 0)
+#define PTE_RW (1ull << 1)
+#define PTE_PS (1ull << 7)
+
+#define COM1_IO_PORT_ID   0
+#define COM1_IO_PORT_ADDR 0x3f8
+#define COM1_IO_PORT_SIZE 8
+
+#define IPI_CH 2
+
+#define ICR_DELIVERY_INIT    5
+#define ICR_DELIVERY_STARTUP 6
+
+#define IPI_QUEUE_LEN 32
+
+struct ipi {
+    uint8_t apic_id;
+    uint8_t delivery_mode;
+    uint8_t vector;
+};
+
+/* Written by vmm0 only, read by vmm1 only. */
+struct ipi_queue {
+    uint32_t head;
+    uint32_t tail;
+    struct ipi ipis[IPI_QUEUE_LEN];
+};
+
+extern char guest_bsp_start[], guest_bsp_end[];
+extern char guest_ap_start[], guest_ap_end[];
+
+uintptr_t guest_ram_vaddr;
+uintptr_t ipi_queue_vaddr;
+seL4_BootInfoHeader *tsc_bootinfo_vaddr;
+
+static uint8_t apic_id;
+static bool waiting_for_sipi;
+static bool started;
+
+static bool send_ipi(uint8_t dest, uint8_t delivery_mode, uint8_t vector)
+{
+    struct ipi_queue *queue = (struct ipi_queue *)ipi_queue_vaddr;
+    uint32_t tail = queue->tail;
+    if (tail - __atomic_load_n(&queue->head, __ATOMIC_ACQUIRE) == IPI_QUEUE_LEN) {
+        return false;
+    }
+    queue->ipis[tail % IPI_QUEUE_LEN] = (struct ipi) { dest, delivery_mode, vector };
+    __atomic_store_n(&queue->tail, tail + 1, __ATOMIC_RELEASE);
+    microkit_notify(IPI_CH);
+    return true;
+}
+
+static void receive_ipis(void)
+{
+    struct ipi_queue *queue = (struct ipi_queue *)ipi_queue_vaddr;
+    uint32_t head = queue->head;
+    while (head != __atomic_load_n(&queue->tail, __ATOMIC_ACQUIRE)) {
+        struct ipi ipi = queue->ipis[head % IPI_QUEUE_LEN];
+        head++;
+        __atomic_store_n(&queue->head, head, __ATOMIC_RELEASE);
+        if (ipi.apic_id != apic_id) {
+            continue;
+        }
+        if (ipi.delivery_mode == ICR_DELIVERY_INIT) {
+            LOG_VMM("INIT IPI: waiting for a Startup IPI\n");
+            waiting_for_sipi = true;
+        } else if (ipi.delivery_mode == ICR_DELIVERY_STARTUP) {
+            /* A Startup IPI is ignored unless the CPU is waiting for one. */
+            if (waiting_for_sipi && !started) {
+                waiting_for_sipi = false;
+                started = guest_start_sipi(ipi.vector);
+            }
+        } else {
+            LOG_VMM_ERR("IPI delivery mode 0x%x not supported\n", ipi.delivery_mode);
+        }
+    }
+}
+
+/* Identity maps the guest's first GiB and the GiB holding the local APIC
+ * with 2 MiB pages, and gives it a flat 64-bit GDT. */
+static uint64_t set_up_bsp_paging(void)
+{
+    uint64_t *pml4 = (uint64_t *)(guest_ram_vaddr + GUEST_PML4_GPA);
+    uint64_t *pdpt = (uint64_t *)(guest_ram_vaddr + GUEST_PDPT_GPA);
+    uint64_t *pd0 = (uint64_t *)(guest_ram_vaddr + GUEST_PD0_GPA);
+    uint64_t *pd3 = (uint64_t *)(guest_ram_vaddr + GUEST_PD3_GPA);
+    memset(pml4, 0, 0x1000);
+    memset(pdpt, 0, 0x1000);
+    pml4[0] = GUEST_PDPT_GPA | PTE_P | PTE_RW;
+    pdpt[0] = GUEST_PD0_GPA | PTE_P | PTE_RW;
+    pdpt[3] = GUEST_PD3_GPA | PTE_P | PTE_RW;
+    for (uint64_t i = 0; i < 512; i++) {
+        pd0[i] = (i << 21) | PTE_P | PTE_RW | PTE_PS;
+        pd3[i] = (0xc0000000ull + (i << 21)) | PTE_P | PTE_RW | PTE_PS;
+    }
+
+    uint64_t *gdt = (uint64_t *)(guest_ram_vaddr + GUEST_GDT_GPA);
+    gdt[0] = 0;
+    gdt[1] = 0x00af9a000000ffffull; /* 64-bit code, selector 8 */
+    gdt[2] = 0x00cf92000000ffffull; /* data, selector 16 */
+    return 3 * sizeof(uint64_t) - 1;
+}
+
+void init(void)
+{
+    bool bsp = microkit_name[3] == '0';
+    apic_id = bsp ? 0 : 1;
+    LOG_VMM("starting \"%s\", APIC ID %u\n", microkit_name, apic_id);
+
+    arch_guest_init_t args = { .bsp = bsp, /* vmm0 runs the bootstrap processor */
+                               .apic_id = apic_id,
+                               .host_tsc_hz = tsc_hz_from_bootinfo(tsc_bootinfo_vaddr),
+                               .pci_init.mmio_aperature_size = 0, /* Disable the virtual PCI bus */
+                               .num_guest_ram_regions = 1,
+                               .guest_ram_regions = { (struct guest_ram_region) {
+                                   .gpa_start = 0, .size = GUEST_RAM_SIZE, .vmm_vaddr = (void *)guest_ram_vaddr } } };
+    if (!guest_init(args)) {
+        LOG_VMM_ERR("Failed to initialise guest\n");
+        return;
+    }
+
+    if (!bsp) {
+        /* This vCPU starts when the guest sends it a Startup IPI. */
+        return;
+    }
+
+    lapic_register_ipi_sender(send_ipi);
+
+    memcpy((void *)(guest_ram_vaddr + GUEST_BSP_GPA), guest_bsp_start, guest_bsp_end - guest_bsp_start);
+    memcpy((void *)(guest_ram_vaddr + GUEST_AP_GPA), guest_ap_start, guest_ap_end - guest_ap_start);
+    uint64_t gdt_limit = set_up_bsp_paging();
+
+    microkit_vcpu_x86_enable_ioport(GUEST_BOOT_VCPU_ID, COM1_IO_PORT_ID, COM1_IO_PORT_ADDR, COM1_IO_PORT_SIZE);
+
+    seL4_VCPUContext regs = { 0 };
+    started = guest_start_long_mode(GUEST_BSP_GPA, GUEST_PML4_GPA, GUEST_GDT_GPA, gdt_limit, &regs);
+}
+
+void notified(microkit_channel ch)
+{
+    if (ch == IPI_CH && apic_id != 0) {
+        receive_ipis();
+    } else {
+        LOG_VMM_ERR("Unexpected channel, ch: 0x%x\n", ch);
+    }
+}
+
+seL4_Bool fault(microkit_child child, microkit_msginfo msginfo, microkit_msginfo *reply_msginfo)
+{
+    if (fault_handle(child, msginfo)) {
+        *reply_msginfo = microkit_msginfo_new(0, 0);
+        return seL4_True;
+    }
+    return seL4_False;
+}

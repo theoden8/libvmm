@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+ Copyright 2026, UNSW (ABN 57 195 873 179)
+ SPDX-License-Identifier: BSD-2-Clause
+-->
+<system>
+    <memory_region name="tsc_bootinfo" size="0x1000" prefill_bootinfo="x86_tsc_freq" />
+    <memory_region name="guest_ram" size="0x1_000_000" />
+    <memory_region name="ipi_queue" size="0x1000" />
+
+    <!-- Runs the guest's vCPU with APIC ID 0, the bootstrap processor. -->
+    <protection_domain name="vmm0" priority="100" stack_size="0x2000">
+        <program_image path="vmm.elf" />
+        <map mr="tsc_bootinfo" vaddr="0x70000000" perms="r" setvar_vaddr="tsc_bootinfo_vaddr" />
+        <map mr="guest_ram" vaddr="0x80000000" perms="rw" setvar_vaddr="guest_ram_vaddr" />
+        <map mr="ipi_queue" vaddr="0x90000000" perms="rw" setvar_vaddr="ipi_queue_vaddr" />
+
+        <virtual_machine name="cpu0">
+            <vcpu id="0"/>
+            <map mr="guest_ram" vaddr="0" perms="rwx" cached="true" />
+        </virtual_machine>
+
+        <!-- Passthrough COM1 serial port -->
+        <ioport id="0" addr="0x3f8" size="8" />
+    </protection_domain>
+
+    <!-- Runs the guest's vCPU with APIC ID 1, started by the guest's Startup IPIs. -->
+    <protection_domain name="vmm1" priority="100" stack_size="0x2000">
+        <program_image path="vmm.elf" />
+        <map mr="tsc_bootinfo" vaddr="0x70000000" perms="r" setvar_vaddr="tsc_bootinfo_vaddr" />
+        <map mr="guest_ram" vaddr="0x80000000" perms="rw" setvar_vaddr="guest_ram_vaddr" />
+        <map mr="ipi_queue" vaddr="0x90000000" perms="rw" setvar_vaddr="ipi_queue_vaddr" />
+
+        <virtual_machine name="cpu1">
+            <vcpu id="0"/>
+            <map mr="guest_ram" vaddr="0" perms="rwx" cached="true" />
+        </virtual_machine>
+    </protection_domain>
+
+    <channel>
+        <end pd="vmm0" id="2" />
+        <end pd="vmm1" id="2" />
+    </channel>
+</system>
