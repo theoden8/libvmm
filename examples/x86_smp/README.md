@@ -1,0 +1,75 @@
+<!--
+     Copyright 2026, UNSW
+     SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+
+# One VMM per vCPU on x86
+
+Two VMMs share one guest's RAM and each run one of its vCPUs. A tiny guest's
+BSP starts its AP with INIT and Startup IPIs, then prints the AP's counter
+as it moves and one result line:
+
+```
+GUEST|RESULT: PASS, both CPUs ran
+```
+
+A FAIL line, or no result line, means the AP did not run alongside the BSP.
+
+`GUEST_FLAGS="-DBSP_EXITS -DAP_EXITS"` adds a CPUID, which always traps to
+the VMM, to each CPU's busy loop. Without it, the result depends on seL4
+preempting a vCPU that spins without trapping.
+
+## Building
+
+```sh
+make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk
+```
+
+## Running with KVM
+
+This needs an Intel host with VT-x and nested virtualisation.
+
+```sh
+make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk qemu
+make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk \
+    BUILD_DIR=build-exits GUEST_FLAGS="-DBSP_EXITS -DAP_EXITS" qemu
+```
+
+## Running with Bochs
+
+Without KVM, Bochs emulates VT-x. It must be built with VMX:
+
+```sh
+./configure --enable-x86-64 --enable-vmx=2 --enable-avx --enable-pci --with-nogui
+make && make install
+```
+
+Boot the image from a GRUB ISO:
+
+```sh
+mkdir -p iso/boot/grub
+cp build/sel4_32.elf build/loader.img iso/
+cat > iso/boot/grub/grub.cfg <<EOF
+set timeout=0
+serial --unit=0 --speed=115200
+terminal_output serial
+menuentry "sel4" {
+  multiboot /sel4_32.elf
+  module /loader.img
+  boot
+}
+EOF
+grub-mkrescue -o boot.iso iso
+cat > bochsrc <<EOF
+megs: 2048
+cpu: model=corei7_skylake_x, count=1, ips=200000000, reset_on_triple_fault=0
+display_library: nogui
+ata0-master: type=cdrom, path=boot.iso, status=inserted
+boot: cdrom
+com1: enabled=1, mode=file, dev=serial.log
+clock: sync=none, time0=local
+EOF
+bochs -q -f bochsrc
+```
+
+The guest's output goes to `serial.log` and takes a few minutes to appear.

@@ -9,7 +9,9 @@
  * and starts it in long mode, with guest RAM identity mapped. The BSP sends
  * INIT and two Startup IPIs to APIC ID 1, whose code is at GUEST_AP_GPA. The
  * AP starts in real mode, writes a marker and counts. The BSP waits for the
- * marker and prints the AP's counter as it moves.
+ * marker and prints the AP's counter as it moves, then one result line. A
+ * wait that lasts WAIT_CYCLES of the TSC, which the guest reads without
+ * trapping, ends in a FAIL line.
  */
 
 #define GUEST_AP_VECTOR 0x09 /* The AP starts at 0x9000 */
@@ -35,6 +37,26 @@
 #else
 #define AP_EXIT
 #endif
+
+#define WAIT_CYCLES (1ull << 33)
+
+/* Sets %r15 to the TSC WAIT_CYCLES from now. */
+.macro start_wait
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    mov $WAIT_CYCLES, %r15
+    add %rax, %r15
+.endm
+
+/* Jumps to \label once the TSC passes %r15. */
+.macro check_wait label
+    rdtsc
+    shl $32, %rdx
+    or %rdx, %rax
+    cmp %r15, %rax
+    jae \label
+.endm
 
 #define COM1_DATA 0x3f8
 #define COM1_LSR  0x3fd
@@ -76,10 +98,14 @@ guest_bsp_start:
 
     /* Wait for the AP's marker */
     mov $MARKER_GPA, %edi
+    start_wait
 2:  pause
     BSP_EXIT
     cmpl $MARKER, (%rdi)
-    jne 2b
+    je 6f
+    check_wait fail_not_started
+    jmp 2b
+6:
 
     lea msg_ap_up(%rip), %rsi
     call puts
@@ -87,12 +113,15 @@ guest_bsp_start:
     /* Print the AP's counter five times, each time once it has moved */
     mov $5, %r12d
 3:  mov COUNTER_GPA, %r14d
+    start_wait
 4:  pause
     BSP_EXIT
     mov COUNTER_GPA, %eax
     cmp %eax, %r14d
-    je 4b
-    mov %eax, %r13d
+    jne 7f
+    check_wait fail_stopped
+    jmp 4b
+7:  mov %eax, %r13d
     lea msg_count(%rip), %rsi
     call puts
     mov %r13d, %edi
@@ -102,7 +131,14 @@ guest_bsp_start:
     dec %r12d
     jnz 3b
 
-    lea msg_done(%rip), %rsi
+    lea msg_pass(%rip), %rsi
+    jmp finish
+fail_not_started:
+    lea msg_fail_not_started(%rip), %rsi
+    jmp finish
+fail_stopped:
+    lea msg_fail_stopped(%rip), %rsi
+finish:
     call puts
 5:  pause
     jmp 5b
@@ -146,7 +182,9 @@ msg_sent:    .asciz "GUEST|BSP: IPIs sent, waiting for the AP\r\n"
 msg_ap_up:   .asciz "GUEST|BSP: AP is up\r\n"
 msg_count:   .asciz "GUEST|BSP: AP counter 0x"
 msg_newline: .asciz "\r\n"
-msg_done:    .asciz "GUEST|BSP: both CPUs ran\r\n"
+msg_pass:    .asciz "GUEST|RESULT: PASS, both CPUs ran\r\n"
+msg_fail_not_started: .asciz "GUEST|RESULT: FAIL, the AP never ran\r\n"
+msg_fail_stopped:     .asciz "GUEST|RESULT: FAIL, the AP stopped running\r\n"
 hex_digits:  .ascii "0123456789abcdef"
 guest_bsp_end:
 
