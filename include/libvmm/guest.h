@@ -43,6 +43,9 @@ typedef struct arch_guest_init {
     /* Is Boot Strap Processor? */
     bool bsp;
 
+    /* This vCPU's local APIC ID. */
+    uint8_t apic_id;
+
     uint64_t host_tsc_hz;
 
     /* HVA to the "virtual APIC" page for Intel APICv operation. */
@@ -93,6 +96,9 @@ bool guest_start_long_mode(uint64_t kernel_rip, uint64_t cr3, uint64_t gdt_gpa, 
 
 /* Starts the guest in architecturally reset state, i.e. real mode, paging + caching off, IP = 0xFFF0. */
 bool guest_start_reset_state(void);
+
+/* Starts the guest as a Startup IPI does: real mode at CS:IP = (vector << 8):0. */
+bool guest_start_sipi(uint8_t vector);
 #else
 #error "Unsupported guest architecture"
 #endif

@@ -300,6 +300,20 @@ bool vcpu_set_up_reset_state(void)
     return true;
 }
 
+bool vcpu_set_up_sipi_state(uint8_t vector)
+{
+    if (!vcpu_set_up_reset_state()) {
+        return false;
+    }
+
+    /* See "MP Initialization Protocol Algorithm for MP Systems" in Intel SDM:
+     * a Startup IPI starts the AP in real mode at 000VV000H. */
+    microkit_vcpu_x86_write_vmcs(GUEST_BOOT_VCPU_ID, VMX_GUEST_CS_SELECTOR, (uint64_t)vector << 8);
+    microkit_vcpu_x86_write_vmcs(GUEST_BOOT_VCPU_ID, VMX_GUEST_CS_BASE, (uint64_t)vector << 12);
+
+    return true;
+}
+
 void vcpu_cache_exit_state(microkit_msginfo msginfo)
 {
     /* Prevent state overwriting, if this goes off then you probably called this or didn't call

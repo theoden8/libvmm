@@ -70,6 +70,9 @@ bool vcpu_set_up_long_mode(uint64_t cr3, uint64_t gdt_gpa, uint64_t gdt_limit);
 /* Sets up the vCPU in architecturally reset state, i.e. real mode, paging + caching off, IP = 0xFFF0. */
 bool vcpu_set_up_reset_state(void);
 
+/* Sets up the vCPU as a Startup IPI leaves it: real mode at CS:IP = (vector << 8):0. */
+bool vcpu_set_up_sipi_state(uint8_t vector);
+
 /* Helpers to keep track of the VCPU state when a VM Exit happens. */
 
 /* seL4 writes the VCPU general purpose and control registers on a VM Exit.

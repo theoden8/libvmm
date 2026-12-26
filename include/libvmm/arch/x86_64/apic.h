@@ -116,6 +116,13 @@ struct ioapic_regs {
 uint32_t lapic_read_reg(int offset);
 void lapic_write_reg(int offset, uint32_t value);
 
+/* Sends an IPI to the vCPU with the given APIC ID, which another VMM runs.
+ * Returns whether it was sent. */
+typedef bool (*lapic_ipi_sender_t)(uint8_t apic_id, uint8_t delivery_mode, uint8_t vector);
+
+/* Registers how IPIs to other vCPUs are sent. Without one they are dropped. */
+void lapic_register_ipi_sender(lapic_ipi_sender_t sender);
+
 #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
 /* Inject a highest priority interrupt that is eligible to be delivered.
  * Assumes that the vCPU's architectural state allow injection! */

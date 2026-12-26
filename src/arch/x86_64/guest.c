@@ -74,6 +74,7 @@ bool guest_init(arch_guest_init_t init_args)
         LOG_VMM_ERR("Failed to initialise virtual IRQ controllers\n");
         return false;
     }
+    lapic_write_reg(REG_LAPIC_ID, (uint32_t)init_args.apic_id << 24);
 
     /* Initialise the CMOS */
     if (!initialise_cmos()) {
@@ -124,6 +125,21 @@ bool guest_start_long_mode(uint64_t kernel_rip, uint64_t cr3, uint64_t gdt_gpa, 
 
     LOG_VMM("starting guest in long mode at 0x%lx\n", kernel_rip);
     microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_RIP, kernel_rip);
+    microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS, VMCS_PPVC_DEFAULT);
+    microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_ENTRY_INTERRUPTION_INFO, 0);
+    microkit_vcpu_x86_on();
+    return true;
+}
+
+bool guest_start_sipi(uint8_t vector)
+{
+    if (!vcpu_set_up_sipi_state(vector)) {
+        LOG_VMM_ERR("Failed to set up virtual CPU\n");
+        return false;
+    }
+
+    LOG_VMM("starting guest at Startup IPI vector 0x%x\n", vector);
+    microkit_vcpu_x86_write_vmcs(0, VMX_GUEST_RIP, 0);
     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_PRIMARY_PROCESSOR_CONTROLS, VMCS_PPVC_DEFAULT);
     microkit_vcpu_x86_write_vmcs(0, VMX_CONTROL_ENTRY_INTERRUPTION_INFO, 0);
     microkit_vcpu_x86_on();

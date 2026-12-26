@@ -511,6 +511,13 @@ static void lapic_write_init_count_reg(uint32_t data)
     }
 }
 
+static lapic_ipi_sender_t ipi_sender;
+
+void lapic_register_ipi_sender(lapic_ipi_sender_t sender)
+{
+    ipi_sender = sender;
+}
+
 static void lapic_write_icr_low(uint32_t data)
 {
     lapic_write_reg(REG_LAPIC_ICR_LOW, data);
@@ -525,6 +532,7 @@ static void lapic_write_icr_low(uint32_t data)
     uint8_t destination_short_hand = (icr >> 18) & 0x3;
 
     int target_vcpu = -1;
+    uint8_t own_apic_id = lapic_read_reg(REG_LAPIC_ID) >> 24;
 
     if (destination_short_hand == 0) {
         /* No shorthand: destination is determined by bits 56-63 */
@@ -532,14 +540,19 @@ static void lapic_write_icr_low(uint32_t data)
 
         if (dest_mode == 0) {
             /* Physical Mode: dest_field is the exact APIC ID */
-            /* Assuming our 1-vCPU BSP has APIC ID 0 */
-            if (dest_field == 0) {
+            if (dest_field == own_apic_id) {
                 target_vcpu = 0;
+            } else {
+                /* Another VMM runs that vCPU */
+                if (!ipi_sender || !ipi_sender(dest_field, delivery_mode, icr & 0xff)) {
+                    LOG_VMM_ERR("dropping IPI to APIC ID 0x%x, delivery mode 0x%x\n", dest_field, delivery_mode);
+                }
+                return;
             }
         } else {
             /* Logical Mode: dest_field is a bitmask */
-            /* Assuming Flat Model, bit 0 corresponds to APIC ID 0 */
-            if (dest_field & 0x01) {
+            /* Assuming Flat Model, bit N corresponds to APIC ID N */
+            if (own_apic_id < 8 && (dest_field & BIT(own_apic_id))) {
                 target_vcpu = 0;
             }
         }
