@@ -19,9 +19,13 @@ A FAIL line, or no result line, means the AP did not run alongside the BSP.
 the VMM, to each CPU's busy loop. Without it, the result depends on seL4
 preempting a vCPU that spins without trapping.
 
-With KVM, both builds passed at commit 6ee790e (one run each, one core).
-Under Bochs only the build with CPUID passes: a vCPU that spins without
-trapping is never preempted there, which points to Bochs's VMX emulation.
+With KVM, both builds passed at commit 6ee790e and a3279ac (one run each,
+one core). Stock Bochs fails the default build: on VM entry it recomputes
+which interrupts EFLAGS.IF blocks only when IF changes, so a guest entered
+with IF clear, from a host with IF clear, stays blocked although
+'External-interrupt exiting' is set. seL4 is then never preempted out of a
+guest that spins without trapping. `bochs-vmentry-interrupt-mask.patch`
+fixes this; with it the default build passes under Bochs too.
 
 ## Building
 
@@ -41,9 +45,13 @@ make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk \
 
 ## Running with Bochs
 
-Without KVM, Bochs emulates VT-x. It must be built with VMX:
+Without KVM, Bochs emulates VT-x. It must be built with VMX and, for the
+default build to pass, with `bochs-vmentry-interrupt-mask.patch`. The patch
+is against Bochs 3.0 and applies to its master as of December 2026:
 
 ```sh
+patch -p1 < /path/to/libvmm/examples/x86_smp/bochs-vmentry-interrupt-mask.patch
+cd bochs
 ./configure --enable-x86-64 --enable-vmx=2 --enable-avx --enable-pci --with-nogui
 make && make install
 ```

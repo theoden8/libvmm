@@ -1,0 +1,13 @@
+--- a/bochs/cpu/vmx.cc	2026-12-26 23:47:08.150577504 +0000
++++ b/bochs/cpu/vmx.cc	2026-12-26 23:47:08.151859205 +0000
+@@ -3310,6 +3310,10 @@
+ 
+   BX_CPU_THIS_PTR in_vmx_guest = true;
+ 
++  // Recompute interrupt blocking for the guest: setEFlags() only does it when
++  // EFLAGS.IF changes, and with 'External-interrupt exiting' IF must not block.
++  handleInterruptMaskChange();
++
+   unmask_event(BX_EVENT_INIT);
+ 
+   if (vm->vmexec_ctrls1.TSC_OFFSET())
