@@ -19,6 +19,10 @@ A FAIL line, or no result line, means the AP did not run alongside the BSP.
 the VMM, to each CPU's busy loop. Without it, the result depends on seL4
 preempting a vCPU that spins without trapping.
 
+With KVM, both builds passed at commit 6ee790e (one run each, one core).
+Under Bochs only the build with CPUID passes: a vCPU that spins without
+trapping is never preempted there, which points to Bochs's VMX emulation.
+
 ## Building
 
 ```sh
