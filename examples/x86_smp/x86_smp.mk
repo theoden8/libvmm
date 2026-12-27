@@ -46,6 +46,12 @@ else
 $(error GUEST must be tiny or linux)
 endif
 
+# With a multi-core kernel, each VMM, and so each vCPU, gets a core of its own.
+ifneq ($(filter smp-%,$(MICROKIT_CONFIG)),)
+SYSTEM_FLAGS += --core-per-vcpu
+QEMU_SMP := -smp $(NUM_VCPUS)
+endif
+
 CFLAGS := \
 	  -ffreestanding \
 	  -g3 -O3 -Wall \
@@ -119,7 +125,7 @@ images.o: $(LIBVMM)/tools/package_guest_images.S $(LINUX) $(INITRD) vm_dsdt.aml
 include $(LIBVMM)/vmm.mk
 
 qemu: $(IMAGE_FILE)
-	qemu-system-x86_64 -accel kvm -m 512M \
+	qemu-system-x86_64 -accel kvm -m 512M $(QEMU_SMP) \
 			-cpu host,+fsgsbase,+pdpe1gb,+xsaveopt,+xsave,+vmx,+vme \
 			-kernel sel4_32.elf -initrd $(IMAGE_FILE) -nographic
 

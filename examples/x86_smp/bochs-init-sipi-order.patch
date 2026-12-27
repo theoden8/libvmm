@@ -1,0 +1,46 @@
+--- a/bochs/cpu/cpu.h	2026-12-27 03:17:26.969459857 +0000
++++ b/bochs/cpu/cpu.h	2026-12-27 03:17:26.981546529 +0000
+@@ -1160,6 +1160,8 @@
+   };
+ 
+   unsigned activity_state;
++  // A Startup IPI that arrived while an INIT was still pending, or -1.
++  int pending_sipi_vector;
+ 
+ #define BX_EVENT_NMI                          (1 <<  0)
+ #define BX_EVENT_SMI                          (1 <<  1)
+--- a/bochs/cpu/event.cc	2026-12-27 03:17:26.968188024 +0000
++++ b/bochs/cpu/event.cc	2026-12-27 03:17:26.982599528 +0000
+@@ -280,7 +280,10 @@
+       VMexit(VMX_VMEXIT_INIT, 0);
+     }
+ #endif
++    int sipi_vector = BX_CPU_THIS_PTR pending_sipi_vector;
+     reset(BX_RESET_SOFTWARE);
++    if (sipi_vector >= 0)
++      deliver_SIPI(sipi_vector);
+ 
+ #if BX_SUPPORT_SMP
+     if (BX_SMP_PROCESSORS > 1) {
+@@ -465,6 +468,10 @@
+     unmask_event(BX_EVENT_INIT | BX_EVENT_SMI | BX_EVENT_NMI);
+     BX_INFO(("CPU %d started up at %04X:%08X by APIC",
+                    BX_CPU_THIS_PTR bx_cpuid, vector*0x100, EIP));
++  } else if (is_unmasked_event_pending(BX_EVENT_INIT)) {
++    // The local APIC took the INIT first, so the Startup IPI applies once
++    // the INIT has put the CPU into wait-for-SIPI.
++    BX_CPU_THIS_PTR pending_sipi_vector = vector;
+   } else {
+     BX_INFO(("CPU %d started up by APIC, but was not halted at that time", BX_CPU_THIS_PTR bx_cpuid));
+   }
+--- a/bochs/cpu/init.cc	2026-12-27 03:17:26.970774116 +0000
++++ b/bochs/cpu/init.cc	2026-12-27 03:17:31.584017903 +0000
+@@ -857,6 +857,8 @@
+ {
+   unsigned n;
+ 
++  BX_CPU_THIS_PTR pending_sipi_vector = -1;
++
+   if (source == BX_RESET_HARDWARE)
+     BX_INFO(("cpu hardware reset"));
+   else if (source == BX_RESET_SOFTWARE)

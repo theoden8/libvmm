@@ -19,7 +19,7 @@ PEER_CH_BASE = 10
 SERIAL_IRQ_CH = 1
 
 
-def system(num_vcpus: int, guest_ram_size: int, serial_irq: bool) -> str:
+def system(num_vcpus: int, guest_ram_size: int, serial_irq: bool, core_per_vcpu: bool) -> str:
     lines = ['<?xml version="1.0" encoding="UTF-8"?>', COPYRIGHT, "<system>"]
     lines += [
         '    <memory_region name="tsc_bootinfo" size="0x1000" prefill_bootinfo="x86_tsc_freq" />',
@@ -32,7 +32,8 @@ def system(num_vcpus: int, guest_ram_size: int, serial_irq: bool) -> str:
         lines += [
             "",
             f"    <!-- Runs the guest's vCPU with APIC ID {i}, {role}. -->",
-            f'    <protection_domain name="vmm{i}" priority="100" stack_size="0x2000">',
+            f'    <protection_domain name="vmm{i}" priority="100" stack_size="0x2000"'
+            + (f' cpu="{i}">' if core_per_vcpu else ">"),
             '        <program_image path="vmm.elf" />',
             '        <map mr="tsc_bootinfo" vaddr="0x70000000" perms="r" setvar_vaddr="tsc_bootinfo_vaddr" />',
             '        <map mr="guest_ram" vaddr="0x80000000" perms="rw" setvar_vaddr="guest_ram_vaddr" />',
@@ -71,12 +72,16 @@ def main():
     parser.add_argument("--num-vcpus", type=int, required=True)
     parser.add_argument("--guest-ram-size", type=lambda s: int(s, 0), required=True)
     parser.add_argument("--serial-irq", action="store_true")
+    # seL4 does not keep a vCPU's CR2 when it switches between vCPUs on one
+    # core, so a page fault on one vCPU can be taken at the other's address.
+    # With a core each, no two vCPUs share one.
+    parser.add_argument("--core-per-vcpu", action="store_true", help="run vmmN on core N")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     if not 1 <= args.num_vcpus <= 8:
         parser.error("--num-vcpus must be between 1 and 8")
     with open(args.output, "w") as f:
-        f.write(system(args.num_vcpus, args.guest_ram_size, args.serial_irq))
+        f.write(system(args.num_vcpus, args.guest_ram_size, args.serial_irq, args.core_per_vcpu))
 
 
 if __name__ == "__main__":
