@@ -122,6 +122,9 @@ struct madt_ioapic_source_override {
 #define MADT_REVISION 5
 #define MADT_FLAGS BIT(0) // PCAT_COMPAT, dual 8259 present as a direct mapping to I/O APIC 0
 
+/* The most local APICs the MADT lists, one per vCPU. */
+#define MADT_MAX_LAPICS 8
+
 struct madt {
     struct dst_header h;
     uint32_t apic_addr;
@@ -130,9 +133,10 @@ struct madt {
     // @billn doing it this way make it hard for user code to add more entries,
     // but for now it make things way easier as we can just do sizeof(struct madt) as it
     // is statically sized.
-    struct madt_lapic lapic_entry;
     struct madt_ioapic ioapic_0_entry;
     struct madt_ioapic_source_override hpet_source_override_entry;
+    /* One per vCPU, the boot processor first. The table's length covers only these. */
+    struct madt_lapic lapic_entries[MADT_MAX_LAPICS];
 } __attribute__((packed));
 
 ////////////////////////////////////////

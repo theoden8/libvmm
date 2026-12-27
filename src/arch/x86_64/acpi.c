@@ -17,6 +17,8 @@
 #include <sddf/util/util.h>
 #include <sddf/timer/client.h>
 
+extern guest_t guest;
+
 /* Internal structures for the tables builder function. */
 
 struct acpi_builder {
@@ -80,20 +82,25 @@ size_t madt_build(struct madt *madt)
     memcpy(madt->h.oem_table_id, ACPI_OEMID, 6);
     madt->h.oem_revision = 1;
 
-    madt->h.length = sizeof(struct madt);
+    /* vCPU i has APIC ID i, and vCPU 0 is the boot processor. */
+    size_t num_lapics = guest.num_vcpus ? guest.num_vcpus : 1;
+    assert(num_lapics <= MADT_MAX_LAPICS);
+    madt->h.length = offsetof(struct madt, lapic_entries) + num_lapics * sizeof(struct madt_lapic);
 
     madt->h.creator_id = 1;
     madt->h.creator_revision = 1;
 
-    madt->lapic_entry = (struct madt_lapic) {
-        .entry = {
-            .type = MADT_ENTRY_TYPE_LAPIC,
-            .length = MADT_ENTRY_LAPIC_LENGTH,
-        },
-        .acpi_processor_id = 0,
-        .apic_id = 0,
-        .flags = MADT_LAPIC_FLAGS,
-    };
+    for (size_t i = 0; i < num_lapics; i++) {
+        madt->lapic_entries[i] = (struct madt_lapic) {
+            .entry = {
+                .type = MADT_ENTRY_TYPE_LAPIC,
+                .length = MADT_ENTRY_LAPIC_LENGTH,
+            },
+            .acpi_processor_id = i,
+            .apic_id = i,
+            .flags = MADT_LAPIC_FLAGS,
+        };
+    }
 
     madt->ioapic_0_entry = (struct madt_ioapic) {
         .entry = {
