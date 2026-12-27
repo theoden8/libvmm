@@ -24,9 +24,10 @@ GUEST|RESULT: PASS, both CPUs ran
 A FAIL line says which check failed. No result line means the BSP never
 finished.
 
-With the uni-core kernel (`MICROKIT_CONFIG=debug`), the CR2 check fails:
-seL4 does not keep a vCPU's CR2, which the VMCS does not hold, when it
-switches between vCPUs on one core. A page fault on one vCPU can then be
+Under Bochs with the uni-core kernel (`MICROKIT_CONFIG=debug`), the CR2
+check fails: seL4 does not keep a vCPU's CR2, which the VMCS does not hold,
+when it switches between vCPUs on one core. This is not yet checked with
+KVM. A page fault on one vCPU can then be
 handled at the other's fault address; Linux with 2 vCPUs had user processes
 segfault under load because of it. With a multi-core kernel
 (`MICROKIT_CONFIG=smp-debug`), each VMM runs on a core of its own, so no
