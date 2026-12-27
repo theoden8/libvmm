@@ -262,8 +262,9 @@ static int get_next_eligible_irq_vector(void)
 
 static bool vcpu_can_take_irq(size_t vcpu_id)
 {
-    // Not executing anything that blocks IRQs
-    if (vcpu_exit_get_interruptability() != 0) {
+    /* "Table 26-3. Format of Interruptibility State": blocking by STI and by
+     * MOV SS hold off external interrupts. Blocking by NMI does not. */
+    if (vcpu_exit_get_interruptability() & (BIT(0) | BIT(1))) {
         return false;
     }
     // IRQ on in cpu register
@@ -649,8 +650,11 @@ static void lapic_reset(void)
 
 static void inject_nmi(void)
 {
-    if (vcpu_exit_get_irq() & BIT(31)) {
-        /* Another event is being injected: the NMI follows it. */
+    /* An NMI waits for another event being injected, and for blocking by STI,
+     * MOV SS or NMI ("Table 26-3. Format of Interruptibility State") to end.
+     * Without NMI-window exiting it is retried at the next interrupt window
+     * or exit. */
+    if ((vcpu_exit_get_irq() & BIT(31)) || (vcpu_exit_get_interruptability() & (BIT(0) | BIT(1) | BIT(3)))) {
         nmi_pending = true;
         vcpu_exit_update_ppvc(VMCS_PPVC_WAIT_IRQ_WINDOW);
         return;
