@@ -6,14 +6,18 @@
 # One VMM per vCPU on x86
 
 Two VMMs share one guest's RAM and each run one of its vCPUs. A tiny guest's
-BSP starts its AP with INIT and Startup IPIs, then prints the AP's counter
-as it moves and one result line:
+BSP starts its AP with INIT and Startup IPIs, and the AP enters long mode as
+Linux's trampoline does. The BSP checks that CPUID gives each CPU its own
+APIC ID and prints the AP's counter as it moves. It then sends the running AP
+fixed IPIs by physical ID, by logical ID and to all but itself, an NMI, and
+INIT and Startup IPIs again, and checks each arrives. Then one result line:
 
 ```
 GUEST|RESULT: PASS, both CPUs ran
 ```
 
-A FAIL line, or no result line, means the AP did not run alongside the BSP.
+A FAIL line says which check failed. No result line means the BSP never
+finished.
 
 `GUEST_FLAGS="-DBSP_EXITS -DAP_EXITS"` adds a CPUID, which always traps to
 the VMM, to each CPU's busy loop. Without it, the result depends on seL4

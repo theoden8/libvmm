@@ -133,7 +133,7 @@ static void start_bsp(void)
 }
 
 /* Identity maps the guest's first GiB and the GiB holding the local APIC
- * with 2 MiB pages, and gives it a flat 64-bit GDT. */
+ * with 2 MiB pages, and gives it a flat GDT. */
 static uint64_t set_up_bsp_paging(void)
 {
     uint64_t *pml4 = (uint64_t *)(guest_ram_vaddr + GUEST_PML4_GPA);
@@ -154,7 +154,8 @@ static uint64_t set_up_bsp_paging(void)
     gdt[0] = 0;
     gdt[1] = 0x00af9a000000ffffull; /* 64-bit code, selector 8 */
     gdt[2] = 0x00cf92000000ffffull; /* data, selector 16 */
-    return 3 * sizeof(uint64_t) - 1;
+    gdt[3] = 0x00cf9a000000ffffull; /* 32-bit code, selector 24, for the AP */
+    return 4 * sizeof(uint64_t) - 1;
 }
 
 void init(void)
