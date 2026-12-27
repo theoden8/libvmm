@@ -112,6 +112,12 @@ static bool vcpu_set_up_control_registers(uint64_t cr0, uint64_t cr3, uint64_t c
      */
     microkit_vcpu_x86_write_vmcs(GUEST_BOOT_VCPU_ID, VMX_CONTROL_CR0_MASK, CR0_NE | CR0_PG | CR0_NW | CR0_CD);
 
+    /* The guest reads the bits set in the masks from the read shadows, and a
+     * MOV to CR0 or CR4 that matches them there does not exit. Reset them too,
+     * or the guest sees control register bits from before a reset. */
+    microkit_vcpu_x86_write_vmcs(GUEST_BOOT_VCPU_ID, VMX_CONTROL_CR0_READ_SHADOW, cr0);
+    microkit_vcpu_x86_write_vmcs(GUEST_BOOT_VCPU_ID, VMX_CONTROL_CR4_READ_SHADOW, cr4);
+
     /* Check that all CR0 and CR4 features we need are supported by the host.
      * We perform this check because seL4 will clear any unsupported feature bits. */
     uint64_t read_back_cr0 = microkit_vcpu_x86_read_vmcs(GUEST_BOOT_VCPU_ID, VMX_GUEST_CR0);
