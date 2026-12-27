@@ -197,6 +197,73 @@ bool pio_get_write_data(uint64_t qualification, seL4_VCPUContext *vctx, uint32_t
     return true;
 }
 
+#define MAX_PIO_PASSTHROUGHS 8
+static struct pio_passthrough {
+    microkit_ioport ioport_id;
+    uint16_t base;
+} pio_passthroughs[MAX_PIO_PASSTHROUGHS];
+static size_t num_pio_passthroughs;
+
+static bool pio_passthrough_access(size_t vcpu_id, uint16_t port_offset, size_t qualification,
+                                   seL4_VCPUContext *vctx, void *cookie)
+{
+    struct pio_passthrough *passthrough = cookie;
+    uint16_t port = passthrough->base + port_offset;
+    int width = pio_fault_to_access_width_bytes(qualification);
+
+    if (pio_fault_is_read(qualification)) {
+        uint32_t data;
+        switch (width) {
+        case 1:
+            data = microkit_x86_ioport_read_8(passthrough->ioport_id, port);
+            break;
+        case 2:
+            data = microkit_x86_ioport_read_16(passthrough->ioport_id, port);
+            break;
+        case 4:
+            data = microkit_x86_ioport_read_32(passthrough->ioport_id, port);
+            break;
+        default:
+            return false;
+        }
+        return pio_emulate_read(qualification, vctx, data);
+    }
+
+    uint32_t data;
+    if (!pio_get_write_data(qualification, vctx, &data)) {
+        return false;
+    }
+    switch (width) {
+    case 1:
+        microkit_x86_ioport_write_8(passthrough->ioport_id, port, data);
+        break;
+    case 2:
+        microkit_x86_ioport_write_16(passthrough->ioport_id, port, data);
+        break;
+    case 4:
+        microkit_x86_ioport_write_32(passthrough->ioport_id, port, data);
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+bool pio_register_passthrough(microkit_ioport ioport_id, uint16_t base, uint16_t size)
+{
+    if (num_pio_passthroughs == MAX_PIO_PASSTHROUGHS) {
+        LOG_VMM_ERR("maximum number of PIO passthroughs registered\n");
+        return false;
+    }
+    struct pio_passthrough *passthrough = &pio_passthroughs[num_pio_passthroughs];
+    *passthrough = (struct pio_passthrough) { .ioport_id = ioport_id, .base = base };
+    if (!fault_register_pio_exception_handler(base, size, pio_passthrough_access, passthrough)) {
+        return false;
+    }
+    num_pio_passthroughs++;
+    return true;
+}
+
 void emulate_ioport_noop_access(uint64_t qualification, seL4_VCPUContext *vctx)
 {
     if (pio_fault_is_read(qualification)) {

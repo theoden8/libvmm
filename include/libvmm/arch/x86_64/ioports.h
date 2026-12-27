@@ -31,3 +31,8 @@ bool pio_emulate_read(uint64_t qualification, seL4_VCPUContext *vctx, uint32_t d
 bool pio_get_write_data(uint64_t qualification, seL4_VCPUContext *vctx, uint32_t *result);
 
 void emulate_ioport_noop_access(uint64_t qualification, seL4_VCPUContext *vctx);
+
+/* Does the accesses to ports [base, base + size), which `ioport_id` gives this VMM,
+ * that other VMMs forward. The vCPU that this VMM runs reaches them directly
+ * with microkit_vcpu_x86_enable_ioport(). */
+bool pio_register_passthrough(microkit_ioport ioport_id, uint16_t base, uint16_t size);
