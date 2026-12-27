@@ -446,6 +446,11 @@ seL4_VCPUContext *vcpu_exit_get_context(void)
     return &vcpu_fault_state.vctx;
 }
 
+void vcpu_exit_discard(void)
+{
+    vcpu_fault_state.valid = false;
+}
+
 void vcpu_exit_prepare_resume(uint64_t rip_additive)
 {
     assert(vcpu_fault_state.valid);

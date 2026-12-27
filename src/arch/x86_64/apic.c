@@ -681,6 +681,8 @@ static bool lapic_deliver(uint8_t delivery_mode, uint8_t vector)
         }
         return true;
     case LAPIC_DELIVERY_INIT:
+        /* A device access the vCPU waits for is abandoned. */
+        fault_cancel_forwarded();
         lapic_reset();
         if (guest.bsp) {
             /* The BSP leaves INIT at the reset vector, as at power-up. */

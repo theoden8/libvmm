@@ -34,3 +34,32 @@ typedef bool (*pio_exception_callback_t)(size_t vcpu_id, uint16_t port_offset, s
                                          seL4_VCPUContext *vctx, void *cookie);
 bool fault_register_pio_exception_handler(uint16_t base, uint16_t size, pio_exception_callback_t callback,
                                           void *cookie);
+
+/* A device access from a vCPU whose VMM does not run the guest's devices,
+ * for the VMM that does to handle on its behalf. */
+struct fault_forward {
+    uint64_t reason; /* IO or EPT_VIOLATION */
+    uint64_t qualification;
+    uint64_t gpa;
+    decoded_instruction_ret_t decoded_ins;
+    seL4_VCPUContext vctx;
+    bool success;
+};
+
+/* Sends an access to the VMM that runs the guest's devices. Returns whether it was sent. */
+typedef bool (*fault_forwarder_t)(const struct fault_forward *forward);
+
+/* Makes this VMM send I/O port accesses, and memory-mapped accesses outside
+ * its local APIC, to the VMM that runs the guest's devices with `forwarder`.
+ * The vCPU waits until fault_complete_forwarded() gives the result. */
+void fault_set_forwarder(fault_forwarder_t forwarder);
+
+/* In the VMM that runs the guest's devices: handles an access another VMM
+ * forwarded, updating its registers and setting its success. */
+void fault_handle_forwarded(struct fault_forward *forward);
+
+/* Completes the access this VMM forwarded, and resumes its vCPU. */
+bool fault_complete_forwarded(const struct fault_forward *forward);
+
+/* Drops the access this VMM forwarded, as when INIT resets the vCPU. */
+void fault_cancel_forwarded(void);

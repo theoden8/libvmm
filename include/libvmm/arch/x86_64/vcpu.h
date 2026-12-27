@@ -78,6 +78,8 @@ bool vcpu_set_up_sipi_state(uint8_t vector);
 /* seL4 writes the VCPU general purpose and control registers on a VM Exit.
  * So we can cache it and avoid a syscall when we need to read it. */
 void vcpu_cache_exit_state(microkit_msginfo msginfo);
+/* Forgets the cached exit state without resuming the vCPU from it. */
+void vcpu_exit_discard(void);
 uint64_t vcpu_exit_get_rip(void);
 void vcpu_exit_update_ppvc(uint64_t ppvc);
 uint64_t vcpu_exit_get_irq(void);

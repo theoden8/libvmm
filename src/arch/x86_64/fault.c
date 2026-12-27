@@ -267,10 +267,24 @@ bool fault_register_ept_exception_handler(uintptr_t base, size_t size, ept_excep
     return true;
 }
 
-static bool handle_ept_fault(seL4_VCPUContext *vctx, seL4_Word qualification, decoded_instruction_ret_t decoded_ins)
-{
-    uint64_t addr = vcpu_exit_get_gpa();
+static fault_forwarder_t fault_forwarder;
+/* An access this VMM forwarded, which its vCPU waits for. */
+static bool forward_pending;
+static uint64_t forward_rip_additive;
 
+static bool ept_fault_is_local(uint64_t addr)
+{
+#if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
+    /* Each vCPU's local APIC is its own. */
+    return addr >= LAPIC_GPA && addr < LAPIC_GPA + LAPIC_SIZE;
+#else
+    return false;
+#endif
+}
+
+static bool handle_ept_fault_at(seL4_VCPUContext *vctx, uint64_t addr, seL4_Word qualification,
+                                decoded_instruction_ret_t decoded_ins)
+{
     if (addr >= IOAPIC_GPA && addr < IOAPIC_GPA + IOAPIC_SIZE) {
         return ioapic_fault_handle(vctx, addr - IOAPIC_GPA, qualification, decoded_ins);
     } else if (addr >= HPET_GPA && addr < HPET_GPA + HPET_SIZE) {
@@ -301,6 +315,11 @@ static bool handle_ept_fault(seL4_VCPUContext *vctx, seL4_Word qualification, de
     }
 
     return false;
+}
+
+static bool handle_ept_fault(seL4_VCPUContext *vctx, seL4_Word qualification, decoded_instruction_ret_t decoded_ins)
+{
+    return handle_ept_fault_at(vctx, vcpu_exit_get_gpa(), qualification, decoded_ins);
 }
 
 struct pio_exception_handler {
@@ -376,6 +395,77 @@ static bool handle_pio_fault(seL4_VCPUContext *vctx, seL4_Word qualification)
     return true;
 }
 
+void fault_set_forwarder(fault_forwarder_t forwarder)
+{
+    fault_forwarder = forwarder;
+}
+
+void fault_handle_forwarded(struct fault_forward *forward)
+{
+    switch (forward->reason) {
+    case IO:
+        forward->success = handle_pio_fault(&forward->vctx, forward->qualification);
+        break;
+    case EPT_VIOLATION:
+        forward->success = handle_ept_fault_at(&forward->vctx, forward->gpa, forward->qualification,
+                                               forward->decoded_ins);
+        break;
+    default:
+        LOG_VMM_ERR("cannot handle a forwarded '%s' fault\n", fault_to_string(forward->reason));
+        forward->success = false;
+    }
+}
+
+bool fault_complete_forwarded(const struct fault_forward *forward)
+{
+    if (!forward_pending) {
+        /* INIT reset the vCPU while the access was forwarded. */
+        return true;
+    }
+    forward_pending = false;
+    if (!forward->success) {
+        LOG_VMM_ERR("forwarded '%s' fault at 0x%lx failed, vCPU will not be resumed\n",
+                    fault_to_string(forward->reason),
+                    forward->reason == IO ? pio_fault_addr(forward->qualification) : forward->gpa);
+        vcpu_exit_discard();
+        return false;
+    }
+    *vcpu_exit_get_context() = forward->vctx;
+    vcpu_exit_prepare_resume(forward_rip_additive);
+    microkit_vcpu_x86_on();
+    return true;
+}
+
+void fault_cancel_forwarded(void)
+{
+    if (forward_pending) {
+        forward_pending = false;
+        vcpu_exit_discard();
+    }
+}
+
+/* Forwards a device access to the VMM that runs the guest's devices, and
+ * stops the vCPU until it completes. */
+static bool forward_fault(seL4_Word reason, seL4_Word qualification, uint64_t gpa,
+                          decoded_instruction_ret_t decoded_ins, seL4_VCPUContext *vctx, uint64_t rip_additive)
+{
+    struct fault_forward forward = {
+        .reason = reason,
+        .qualification = qualification,
+        .gpa = gpa,
+        .decoded_ins = decoded_ins,
+        .vctx = *vctx,
+    };
+    if (!fault_forwarder(&forward)) {
+        LOG_VMM_ERR("failed to forward '%s' fault\n", fault_to_string(reason));
+        return false;
+    }
+    forward_pending = true;
+    forward_rip_additive = rip_additive;
+    microkit_vcpu_x86_off();
+    return true;
+}
+
 bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
 {
     bool success = false;
@@ -402,11 +492,25 @@ bool fault_handle(size_t vcpu_id, microkit_msginfo msginfo)
         decoded_ins = decode_instruction(vcpu_id, rip);
         if (decoded_ins.type == INSTRUCTION_DECODE_FAIL) {
             success = false;
+        } else if (fault_forwarder && !ept_fault_is_local(vcpu_exit_get_gpa())) {
+            /* "30.2.5 Information for VM Exits Due to Instruction Execution":
+             * the instruction length is not valid for EPT faults. */
+            return forward_fault(f_reason, qualification, vcpu_exit_get_gpa(), decoded_ins, vctx, decoded_ins.len);
         } else {
             success = handle_ept_fault(vctx, qualification, decoded_ins);
         }
         break;
     case IO:
+        if (fault_forwarder) {
+            if (pio_fault_is_string_op(qualification)) {
+                /* The VMM that runs the devices could not reach this vCPU's string operand. */
+                LOG_VMM_ERR("cannot forward string I/O to port 0x%x\n", pio_fault_addr(qualification));
+                success = false;
+                break;
+            }
+            return forward_fault(f_reason, qualification, 0, (decoded_instruction_ret_t) { 0 }, vctx,
+                                 vcpu_exit_get_instruction_len());
+        }
         success = handle_pio_fault(vctx, qualification);
         break;
     case XSETBV:
