@@ -9,7 +9,9 @@
  * and starts it in long mode, with guest RAM identity mapped. The BSP sends
  * INIT and two Startup IPIs to APIC ID 1, whose code is at GUEST_AP_GPA. The
  * AP starts in real mode, enters long mode as Linux's trampoline does,
- * enables its local APIC and interrupts, writes a marker and counts. The BSP waits for the marker and
+ * enables its local APIC and interrupts, prints a line and reads the I/O
+ * APIC's version through the devices that vmm0 runs, writes a marker and
+ * counts. The BSP waits for the marker and
  * prints the AP's counter as it moves. It then sends the running AP fixed
  * IPIs to its physical ID, to its logical ID and to all but itself, an NMI,
  * and INIT and Startup IPIs again, checking each arrives. Then one result
@@ -24,6 +26,7 @@
 #define AP_IPIS_GPA     0x700c /* Fixed IPIs the AP took */
 #define AP_NMIS_GPA     0x7010 /* NMIs the AP took */
 #define AP_STARTS_GPA   0x7014 /* Times the AP started */
+#define AP_IOAPIC_VER_GPA 0x7018 /* The I/O APIC version the AP read */
 #define STACK_TOP_GPA   0x7000
 #define AP_STACK_GPA    0x6000
 #define AP_IDT_GPA      0xa000 /* 256 gates of 16 bytes */
@@ -43,6 +46,9 @@
 #define IPI_VECTOR      0x40
 #define AP_LOGICAL_ID   0x02 /* flat model: bit 1 */
 
+#define IOAPIC_REGSEL  0xfec00000
+#define IOAPIC_WIN     0xfec00010
+#define IOAPIC_VER     1
 #define LAPIC_EOI      0xfee000b0
 #define LAPIC_LDR      0xfee000d0
 #define LAPIC_SVR      0xfee000f0
@@ -176,6 +182,16 @@ guest_bsp_start:
     lea msg_cpuid(%rip), %rsi
     call puts
 
+    /* The AP reaches the I/O APIC, which only vmm0 runs, as the BSP does. */
+    mov $IOAPIC_REGSEL, %edi
+    movl $IOAPIC_VER, (%rdi)
+    mov $IOAPIC_WIN, %edi
+    mov (%rdi), %eax
+    cmp %eax, AP_IOAPIC_VER_GPA
+    jne fail_ioapic
+    lea msg_ioapic(%rip), %rsi
+    call puts
+
     /* Print the AP's counter five times, each time once it has moved */
     mov $5, %r12d
 3:  mov COUNTER_GPA, %r14d
@@ -238,6 +254,9 @@ fail_nmi:
     jmp finish
 fail_restart:
     lea msg_fail_restart(%rip), %rsi
+    jmp finish
+fail_ioapic:
+    lea msg_fail_ioapic(%rip), %rsi
 finish:
     call puts
 5:  pause
@@ -281,6 +300,7 @@ msg_hello:   .asciz "GUEST|BSP: running, sending INIT and Startup IPIs to APIC I
 msg_sent:    .asciz "GUEST|BSP: IPIs sent, waiting for the AP\r\n"
 msg_ap_up:   .asciz "GUEST|BSP: AP is up\r\n"
 msg_cpuid:   .asciz "GUEST|BSP: CPUID gives APIC ID 0 on the BSP and 1 on the AP\r\n"
+msg_ioapic:  .asciz "GUEST|BSP: AP read the same I/O APIC version as the BSP\r\n"
 msg_ipis:    .asciz "GUEST|BSP: AP took fixed IPIs by physical ID, logical ID and all-but-self\r\n"
 msg_nmi:     .asciz "GUEST|BSP: AP took an NMI\r\n"
 msg_restart: .asciz "GUEST|BSP: INIT and Startup IPIs restarted the AP\r\n"
@@ -292,6 +312,7 @@ msg_fail_stopped:     .asciz "GUEST|RESULT: FAIL, the AP stopped running\r\n"
 msg_fail_cpuid:       .asciz "GUEST|RESULT: FAIL, CPUID gives the wrong APIC ID\r\n"
 msg_fail_ipi:         .asciz "GUEST|RESULT: FAIL, the AP missed a fixed IPI\r\n"
 msg_fail_nmi:         .asciz "GUEST|RESULT: FAIL, the AP missed an NMI\r\n"
+msg_fail_ioapic:      .asciz "GUEST|RESULT: FAIL, the AP read another I/O APIC version\r\n"
 msg_fail_restart:     .asciz "GUEST|RESULT: FAIL, INIT and Startup IPIs did not restart the AP\r\n"
 hex_digits:  .ascii "0123456789abcdef"
 guest_bsp_end:
@@ -357,6 +378,31 @@ ap_long:
     lapic_write LAPIC_SVR, 0x1ff
     sti
 
+    /* Print through COM1, which only vmm0 has, on the first start only so
+     * as not to mix with the BSP's result line. */
+    cmpl $1, AP_STARTS_GPA
+    jne 5f
+    lea ap_hello(%rip), %rsi
+2:  movb (%rsi), %bl
+    test %bl, %bl
+    jz 4f
+    mov $COM1_LSR, %dx
+3:  in %dx, %al
+    test $0x20, %al
+    jz 3b
+    mov %bl, %al
+    mov $COM1_DATA, %dx
+    out %al, %dx
+    inc %rsi
+    jmp 2b
+4:
+    /* Read the I/O APIC's version. */
+    lapic_write IOAPIC_REGSEL, IOAPIC_VER
+    mov $IOAPIC_WIN, %edi
+    mov (%rdi), %eax
+    mov %eax, AP_IOAPIC_VER_GPA
+5:
+
     movl $MARKER, MARKER_GPA
 1:  incl COUNTER_GPA
     AP_EXIT
@@ -384,6 +430,9 @@ ap_nmi:
     iretq
 ap_spurious:
     iretq
+
+ap_hello:
+    .asciz "GUEST|AP: printing through vmm0\r\n"
 
 ap_gdtr:
     .word GDT_LIMIT

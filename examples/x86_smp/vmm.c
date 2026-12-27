@@ -9,6 +9,8 @@
 #include <microkit.h>
 #include <libvmm/libvmm.h>
 #include <libvmm/arch/x86_64/apic.h>
+#include <libvmm/arch/x86_64/fault.h>
+#include <libvmm/arch/x86_64/ioports.h>
 
 /*
  * One guest with NUM_VCPUS vCPUs, each run by its own VMM. Every VMM is this
@@ -16,7 +18,8 @@
  * its BSP once every VMM is ready; the others wait for the guest to start
  * their vCPU with INIT and Startup IPIs. All map the same guest RAM.
  * Interrupts between vCPUs go through a queue in shared memory for each pair
- * of VMMs, and a notification.
+ * of VMMs, and a notification. vmm0 runs the guest's devices, and the other
+ * VMMs forward their vCPUs' device accesses to it, one at a time each.
  */
 
 #define GUEST_RAM_SIZE 0x1000000
@@ -59,10 +62,25 @@ struct ipi_queue {
     struct ipi ipis[IPI_QUEUE_LEN];
 };
 
+#define DEVICE_VMM 0
+
+enum forward_state {
+    FORWARD_IDLE,
+    FORWARD_REQUESTED,
+    FORWARD_DONE,
+};
+
+/* A device access from one VMM's vCPU, which vmm0 handles. */
+struct forward_slot {
+    uint32_t state;
+    struct fault_forward forward;
+};
+
 struct smp_shared {
     struct lapic_shared lapic;
     /* queues[from][to] */
     struct ipi_queue queues[NUM_VCPUS][NUM_VCPUS];
+    struct forward_slot forwards[NUM_VCPUS];
 };
 
 extern char guest_bsp_start[], guest_bsp_end[];
@@ -110,6 +128,42 @@ static void receive_ipis(size_t from)
             LOG_VMM_ERR("failed to take an IPI from vCPU %lu, delivery mode 0x%x\n", from, ipi.delivery_mode);
         }
     }
+}
+
+static bool forward_to_device_vmm(const struct fault_forward *forward)
+{
+    struct forward_slot *slot = &smp()->forwards[vcpu_index];
+    if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != FORWARD_IDLE) {
+        return false;
+    }
+    slot->forward = *forward;
+    __atomic_store_n(&slot->state, FORWARD_REQUESTED, __ATOMIC_RELEASE);
+    microkit_notify(PEER_CH_BASE + DEVICE_VMM);
+    return true;
+}
+
+/* In vmm0: handles the device access vCPU `from` forwarded, if any. */
+static void handle_forward(size_t from)
+{
+    struct forward_slot *slot = &smp()->forwards[from];
+    if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != FORWARD_REQUESTED) {
+        return;
+    }
+    fault_handle_forwarded(&slot->forward);
+    __atomic_store_n(&slot->state, FORWARD_DONE, __ATOMIC_RELEASE);
+    microkit_notify(PEER_CH_BASE + from);
+}
+
+/* In the other VMMs: completes this vCPU's forwarded access once vmm0 is done. */
+static void complete_forward(void)
+{
+    struct forward_slot *slot = &smp()->forwards[vcpu_index];
+    if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) != FORWARD_DONE) {
+        return;
+    }
+    struct fault_forward forward = slot->forward;
+    __atomic_store_n(&slot->state, FORWARD_IDLE, __ATOMIC_RELEASE);
+    fault_complete_forwarded(&forward);
 }
 
 static bool all_vcpus_present(void)
@@ -177,8 +231,15 @@ void init(void)
         return;
     }
 
-    if (!lapic_smp_init(&smp()->lapic, vcpu_index, 0, send_ipi)) {
+    if (!lapic_smp_init(&smp()->lapic, vcpu_index, DEVICE_VMM, send_ipi)) {
         LOG_VMM_ERR("Failed to initialise SMP\n");
+        return;
+    }
+
+    if (vcpu_index != DEVICE_VMM) {
+        fault_set_forwarder(forward_to_device_vmm);
+    } else if (!pio_register_passthrough(COM1_IO_PORT_ID, COM1_IO_PORT_ADDR, COM1_IO_PORT_SIZE)) {
+        LOG_VMM_ERR("Failed to pass COM1 through for the other vCPUs\n");
         return;
     }
 
@@ -197,7 +258,13 @@ void init(void)
 void notified(microkit_channel ch)
 {
     if (ch >= PEER_CH_BASE && ch < PEER_CH_BASE + NUM_VCPUS && ch != PEER_CH_BASE + vcpu_index) {
-        receive_ipis(ch - PEER_CH_BASE);
+        size_t from = ch - PEER_CH_BASE;
+        receive_ipis(from);
+        if (vcpu_index == DEVICE_VMM) {
+            handle_forward(from);
+        } else if (from == DEVICE_VMM) {
+            complete_forward();
+        }
     } else {
         LOG_VMM_ERR("Unexpected channel, ch: 0x%x\n", ch);
     }

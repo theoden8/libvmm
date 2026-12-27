@@ -5,12 +5,15 @@
 
 # One VMM per vCPU on x86
 
-Two VMMs share one guest's RAM and each run one of its vCPUs. A tiny guest's
-BSP starts its AP with INIT and Startup IPIs, and the AP enters long mode as
-Linux's trampoline does. The BSP checks that CPUID gives each CPU its own
-APIC ID and prints the AP's counter as it moves. It then sends the running AP
-fixed IPIs by physical ID, by logical ID and to all but itself, an NMI, and
-INIT and Startup IPIs again, and checks each arrives. Then one result line:
+Two VMMs share one guest's RAM and each run one of its vCPUs. vmm0 runs the
+guest's devices, and vmm1 forwards its vCPU's device accesses to it. A tiny
+guest's BSP starts its AP with INIT and Startup IPIs, and the AP enters long
+mode as Linux's trampoline does, then prints a line through COM1 and reads
+the I/O APIC, both of which only vmm0 has. The BSP checks that CPUID gives
+each CPU its own APIC ID and that the AP read the same I/O APIC version, and
+prints the AP's counter as it moves. It then sends the running AP fixed IPIs
+by physical ID, by logical ID and to all but itself, an NMI, and INIT and
+Startup IPIs again, and checks each arrives. Then one result line:
 
 ```
 GUEST|RESULT: PASS, both CPUs ran

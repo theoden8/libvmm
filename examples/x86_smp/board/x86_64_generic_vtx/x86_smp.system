@@ -6,7 +6,7 @@
 <system>
     <memory_region name="tsc_bootinfo" size="0x1000" prefill_bootinfo="x86_tsc_freq" />
     <memory_region name="guest_ram" size="0x1_000_000" />
-    <memory_region name="smp_shared" size="0x1000" />
+    <memory_region name="smp_shared" size="0x4000" />
 
     <!-- Runs the guest's vCPU with APIC ID 0, the bootstrap processor. -->
     <protection_domain name="vmm0" priority="100" stack_size="0x2000">
