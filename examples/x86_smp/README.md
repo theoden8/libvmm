@@ -40,6 +40,19 @@ fixes this; with it the default build passes under Bochs too.
 make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk
 ```
 
+`NUM_VCPUS` sets the number of vCPUs, and so of VMMs, from 1 to 8; it
+defaults to 2. `GUEST=linux` boots the simple example's Linux and initrd
+instead of the tiny test, with every vCPU in the MADT:
+
+```sh
+make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk \
+    BUILD_DIR=build-linux4 GUEST=linux NUM_VCPUS=4
+```
+
+Linux should report `smp: Brought up 1 node, 4 CPUs` and reach the login
+prompt. Under patched Bochs it did with 1, 2 and 4 vCPUs. One of two runs
+with 2 vCPUs had a user process segfault on CPU 1 during boot.
+
 ## Running with KVM
 
 This needs an Intel host with VT-x and nested virtualisation.

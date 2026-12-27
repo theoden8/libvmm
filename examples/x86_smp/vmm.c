@@ -14,17 +14,27 @@
 
 /*
  * One guest with NUM_VCPUS vCPUs, each run by its own VMM. Every VMM is this
- * program: vmmN runs the vCPU with APIC ID N. vmm0 loads the guest and starts
- * its BSP once every VMM is ready; the others wait for the guest to start
+ * program: vmmN runs the vCPU with APIC ID N. vmm0 loads the guest, the tiny
+ * test in guest.S or Linux, and starts its BSP once every VMM is ready; the others wait for the guest to start
  * their vCPU with INIT and Startup IPIs. All map the same guest RAM.
  * Interrupts between vCPUs go through a queue in shared memory for each pair
  * of VMMs, and a notification. vmm0 runs the guest's devices, and the other
  * VMMs forward their vCPUs' device accesses to it, one at a time each.
  */
 
-#define GUEST_RAM_SIZE 0x1000000
+#if defined(GUEST_linux)
+#define GUEST_CMDLINE "earlyprintk=serial,0x3f8,115200 debug console=ttyS0,115200 earlycon=serial,0x3f8,115200 loglevel=8"
+#define GUEST_CMDLINE_QEMU GUEST_CMDLINE " tsc=nowatchdog"
 
-/* Where the guest's paging structures, GDT and code go. */
+#define SERIAL_IRQ_CH    1
+#define COM1_IOAPIC_CHIP 0
+#define COM1_IOAPIC_PIN  4
+
+extern char _guest_kernel_image[], _guest_kernel_image_end[];
+extern char _guest_initrd_image[], _guest_initrd_image_end[];
+extern char _guest_dsdt_aml[], _guest_dsdt_aml_end[];
+#else
+/* Where the tiny guest's paging structures, GDT and code go. */
 #define GUEST_PML4_GPA 0x1000
 #define GUEST_PDPT_GPA 0x2000
 #define GUEST_PD0_GPA  0x3000 /* 0 to 1 GiB */
@@ -36,6 +46,10 @@
 #define PTE_P  (1ull << 0)
 #define PTE_RW (1ull << 1)
 #define PTE_PS (1ull << 7)
+
+extern char guest_bsp_start[], guest_bsp_end[];
+extern char guest_ap_start[], guest_ap_end[];
+#endif
 
 #define COM1_IO_PORT_ID   0
 #define COM1_IO_PORT_ADDR 0x3f8
@@ -83,9 +97,6 @@ struct smp_shared {
     struct forward_slot forwards[NUM_VCPUS];
 };
 
-extern char guest_bsp_start[], guest_bsp_end[];
-extern char guest_ap_start[], guest_ap_end[];
-
 uintptr_t guest_ram_vaddr;
 uintptr_t smp_shared_vaddr;
 seL4_BootInfoHeader *tsc_bootinfo_vaddr;
@@ -93,7 +104,9 @@ seL4_BootInfoHeader *tsc_bootinfo_vaddr;
 static size_t vcpu_index;
 static bool bsp_started;
 
+#if !defined(GUEST_linux)
 static uint64_t set_up_bsp_paging(void);
+#endif
 
 static struct smp_shared *smp(void)
 {
@@ -176,6 +189,32 @@ static bool all_vcpus_present(void)
     return true;
 }
 
+#if defined(GUEST_linux)
+static void start_bsp(void)
+{
+    size_t kernel_size = _guest_kernel_image_end - _guest_kernel_image;
+    size_t initrd_size = _guest_initrd_image_end - _guest_initrd_image;
+    size_t dsdt_aml_size = _guest_dsdt_aml_end - _guest_dsdt_aml;
+    /* The MADT lists a local APIC for each of the NUM_VCPUS vCPUs. */
+    seL4_VCPUContext initial_regs;
+    linux_x86_setup_ret_t linux_setup;
+    if (!linux_setup_images((uintptr_t)_guest_kernel_image, kernel_size, (uintptr_t)_guest_initrd_image, initrd_size,
+                            _guest_dsdt_aml, dsdt_aml_size, hypervisor_present() ? GUEST_CMDLINE_QEMU : GUEST_CMDLINE,
+                            &initial_regs, &linux_setup)) {
+        LOG_VMM_ERR("Failed to initialise guest images\n");
+        return;
+    }
+
+    microkit_irq_ack(SERIAL_IRQ_CH);
+    if (!virq_register_passthrough(X86_IOAPIC_IRQ_ROUTE(COM1_IOAPIC_CHIP, COM1_IOAPIC_PIN), SERIAL_IRQ_CH)) {
+        LOG_VMM_ERR("Failed to passthrough COM1 IRQ\n");
+        return;
+    }
+
+    bsp_started = guest_start_long_mode(linux_setup.kernel_entry_gpa, linux_setup.pml4_gpa, linux_setup.gdt_gpa,
+                                        linux_setup.gdt_limit, &initial_regs);
+}
+#else
 static void start_bsp(void)
 {
     memcpy((void *)(guest_ram_vaddr + GUEST_BSP_GPA), guest_bsp_start, guest_bsp_end - guest_bsp_start);
@@ -211,6 +250,7 @@ static uint64_t set_up_bsp_paging(void)
     gdt[3] = 0x00cf9a000000ffffull; /* 32-bit code, selector 24, for the AP */
     return 4 * sizeof(uint64_t) - 1;
 }
+#endif
 
 void init(void)
 {
@@ -257,6 +297,14 @@ void init(void)
 
 void notified(microkit_channel ch)
 {
+#if defined(GUEST_linux)
+    if (ch == SERIAL_IRQ_CH && vcpu_index == DEVICE_VMM) {
+        if (!virq_handle_passthrough(ch)) {
+            LOG_VMM_ERR("Serial IRQ dropped\n");
+        }
+        return;
+    }
+#endif
     if (ch >= PEER_CH_BASE && ch < PEER_CH_BASE + NUM_VCPUS && ch != PEER_CH_BASE + vcpu_index) {
         size_t from = ch - PEER_CH_BASE;
         receive_ipis(from);
