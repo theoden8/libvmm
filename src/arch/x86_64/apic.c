@@ -75,6 +75,24 @@ static bool inject_ioapic_irq(int ioapic, int pin);
 static void inject_nmi(void);
 static bool nmi_pending;
 
+/* The guest's other vCPUs, each run by another VMM. */
+static struct lapic_shared *smp_shared;
+static size_t smp_own_index;
+static size_t smp_ioapic_owner;
+static lapic_ipi_sender_t smp_sender;
+
+/* Besides a delivery mode, a message between VMMs carries these flags. */
+#define LAPIC_MSG_DELIVERY_MODE 0x7
+#define LAPIC_MSG_IOAPIC        BIT(4) /* an interrupt from the I/O APIC, whose EOI goes back to it */
+#define LAPIC_MSG_LEVEL         BIT(5) /* a level-triggered interrupt from the I/O APIC */
+#define LAPIC_MSG_EOI           BIT(6) /* to the I/O APIC's VMM: a vCPU ended an interrupt from it */
+
+/* Vectors this vCPU took from an I/O APIC in another VMM, a bit each. */
+static uint32_t remote_ioapic_vectors[256 / 32];
+
+static void ioapic_eoi(uint8_t vector);
+static void lapic_set_trigger_mode(uint8_t vector, bool level);
+
 uint32_t lapic_read_reg(int offset)
 {
     assert(offset < 0x1000);
@@ -350,6 +368,26 @@ static void lapic_write_eoi(void)
     int isr_reg_off = REG_LAPIC_ISR_0 + (isr_n * IRR_ISR_MULTIPLIER);
     lapic_write_reg(isr_reg_off, lapic_read_reg(isr_reg_off) & ~BIT(isr_idx));
 
+    if (remote_ioapic_vectors[isr_n] & BIT(isr_idx)) {
+        /* [1] "12.8.5 Signaling Interrupt Servicing Completion": the EOI goes
+         * to the I/O APIC, in another VMM. */
+        remote_ioapic_vectors[isr_n] &= ~BIT(isr_idx);
+        if (!smp_sender(smp_ioapic_owner, LAPIC_MSG_EOI, done_vector)) {
+            LOG_VMM_ERR("failed to send EOI of vector 0x%x to the I/O APIC\n", done_vector);
+        }
+    } else {
+        ioapic_eoi(done_vector);
+    }
+
+    int next_irq_vector = get_next_eligible_irq_vector();
+    if (next_irq_vector != -1) {
+        inject_lapic_irq(GUEST_BOOT_VCPU_ID, next_irq_vector);
+    }
+}
+
+/* Ends an interrupt from the I/O APIC with this vector. */
+static void ioapic_eoi(uint8_t done_vector)
+{
     for (int i = 0; i < IOAPIC_NUM_PINS; i++) {
         if (ioapic_regs.virq_handle_map[i].valid) {
             uint8_t candidate_vector = ioapic_pin_to_vector(0, i);
@@ -372,11 +410,6 @@ static void lapic_write_eoi(void)
                 break;
             }
         }
-    }
-
-    int next_irq_vector = get_next_eligible_irq_vector();
-    if (next_irq_vector != -1) {
-        inject_lapic_irq(GUEST_BOOT_VCPU_ID, next_irq_vector);
     }
 }
 
@@ -521,20 +554,17 @@ static void lapic_write_init_count_reg(uint32_t data)
     }
 }
 
-/* The guest's other vCPUs, each run by another VMM. */
-static struct lapic_shared *smp_shared;
-static size_t smp_own_index;
-static lapic_ipi_sender_t smp_sender;
 /* [1] "MP Initialization Protocol Algorithm": an AP waits for a Startup IPI after INIT. */
 static bool wait_for_sipi;
-bool lapic_smp_init(struct lapic_shared *shared, size_t own_index, lapic_ipi_sender_t sender)
+bool lapic_smp_init(struct lapic_shared *shared, size_t own_index, size_t ioapic_owner, lapic_ipi_sender_t sender)
 {
-    if (own_index >= LAPIC_MAX_VCPUS || !sender) {
-        LOG_VMM_ERR("invalid vCPU index %lu or no IPI sender\n", own_index);
+    if (own_index >= LAPIC_MAX_VCPUS || ioapic_owner >= LAPIC_MAX_VCPUS || !sender) {
+        LOG_VMM_ERR("invalid vCPU index %lu or %lu, or no IPI sender\n", own_index, ioapic_owner);
         return false;
     }
     smp_shared = shared;
     smp_own_index = own_index;
+    smp_ioapic_owner = ioapic_owner;
     smp_sender = sender;
 
     struct lapic_shared_vcpu *own = &smp_shared->vcpus[own_index];
@@ -706,7 +736,15 @@ static bool lapic_deliver(uint8_t delivery_mode, uint8_t vector)
 
 bool lapic_receive_ipi(uint8_t delivery_mode, uint8_t vector)
 {
-    return lapic_deliver(delivery_mode, vector);
+    if (delivery_mode & LAPIC_MSG_EOI) {
+        ioapic_eoi(vector);
+        return true;
+    }
+    if (delivery_mode & LAPIC_MSG_IOAPIC) {
+        remote_ioapic_vectors[vector / 32] |= BIT(vector % 32);
+        lapic_set_trigger_mode(vector, delivery_mode & LAPIC_MSG_LEVEL);
+    }
+    return lapic_deliver(delivery_mode & LAPIC_MSG_DELIVERY_MODE, vector);
 }
 
 static void lapic_write_icr_low(uint32_t data)
@@ -1101,8 +1139,47 @@ static bool inject_ioapic_irq(int ioapic, int pin)
     }
 #endif
 
-    // @billn need to read cpu id from redirection register, revisit for multi vcpu
-    return inject_lapic_irq(0, vector);
+    /* [2] "3.2.4. 82093AA (IOAPIC) I/O Redirection Table Registers": the
+     * destination mode (bit 11) and destination field (bits 63:56) choose
+     * the local APICs, as for IPIs. */
+    uint64_t entry = ioapic_regs.ioredtbl[pin];
+    bool level = entry & BIT(15);
+    uint32_t targets = ipi_targets(0, (entry >> 11) & 0x1, entry >> 56);
+    if (delivery_mode == LAPIC_DELIVERY_LOWEST) {
+        /* Which processor of the destination takes it is model specific: here, the lowest index. */
+        targets &= -targets;
+    }
+    if (!targets) {
+        /* No processor takes it, so none will end it. */
+        ioapic_regs.ioredtbl[pin] &= ~BIT(14);
+        return false;
+    }
+
+    bool success = true;
+    size_t own = smp_shared ? smp_own_index : 0;
+    for (size_t i = 0; i < LAPIC_MAX_VCPUS; i++) {
+        if (!(targets & BIT(i))) {
+            continue;
+        }
+        if (i == own) {
+            lapic_set_trigger_mode(vector, level);
+            success &= inject_lapic_irq(0, vector);
+        } else {
+            uint8_t message = LAPIC_DELIVERY_FIXED | LAPIC_MSG_IOAPIC | (level ? LAPIC_MSG_LEVEL : 0);
+            success &= smp_sender(i, message, vector);
+        }
+    }
+    return success;
+}
+
+/* [1] "12.8.4 Interrupt Acceptance for Fixed Interrupts": "Upon acceptance of an
+ * interrupt into the IRR, the corresponding TMR bit is cleared for edge-triggered
+ * interrupts and set for level-triggered interrupts." */
+static void lapic_set_trigger_mode(uint8_t vector, bool level)
+{
+    int tmr_reg_off = REG_LAPIC_TMR_0 + (vector / 32) * IRR_ISR_MULTIPLIER;
+    uint32_t tmr = lapic_read_reg(tmr_reg_off);
+    lapic_write_reg(tmr_reg_off, level ? tmr | BIT(vector % 32) : tmr & ~BIT(vector % 32));
 }
 
 bool ioapic_assert_pin(int ioapic, int pin, bool assert)

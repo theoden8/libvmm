@@ -177,7 +177,7 @@ void init(void)
         return;
     }
 
-    if (!lapic_smp_init(&smp()->lapic, vcpu_index, send_ipi)) {
+    if (!lapic_smp_init(&smp()->lapic, vcpu_index, 0, send_ipi)) {
         LOG_VMM_ERR("Failed to initialise SMP\n");
         return;
     }

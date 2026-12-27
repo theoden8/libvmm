@@ -140,15 +140,18 @@ struct lapic_shared {
     struct lapic_shared_vcpu vcpus[LAPIC_MAX_VCPUS];
 };
 
-/* Sends an interrupt to the vCPU at the given index of the shared table,
- * which another VMM runs. Returns whether it was sent. */
+/* Sends a message to the vCPU at the given index of the shared table, which
+ * another VMM runs, for it to pass to lapic_receive_ipi(). Returns whether it
+ * was sent. */
 typedef bool (*lapic_ipi_sender_t)(size_t vcpu_index, uint8_t delivery_mode, uint8_t vector);
 
 /* Lets this vCPU, at `own_index` of `shared`, send interrupts to the guest's
- * other vCPUs with `sender`. Without this the guest has one vCPU. */
-bool lapic_smp_init(struct lapic_shared *shared, size_t own_index, lapic_ipi_sender_t sender);
+ * other vCPUs with `sender`. The vCPU at `ioapic_owner` runs the I/O APIC.
+ * Without this the guest has one vCPU. */
+bool lapic_smp_init(struct lapic_shared *shared, size_t own_index, size_t ioapic_owner, lapic_ipi_sender_t sender);
 
-/* Delivers to this vCPU an interrupt another vCPU sent with `sender`. */
+/* Delivers to this vCPU a message another vCPU's VMM sent with `sender`. Its
+ * `delivery_mode` and `vector` are only to pass on. */
 bool lapic_receive_ipi(uint8_t delivery_mode, uint8_t vector);
 
 #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
