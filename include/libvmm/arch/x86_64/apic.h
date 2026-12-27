@@ -116,12 +116,40 @@ struct ioapic_regs {
 uint32_t lapic_read_reg(int offset);
 void lapic_write_reg(int offset, uint32_t value);
 
-/* Sends an IPI to the vCPU with the given APIC ID, which another VMM runs.
- * Returns whether it was sent. */
-typedef bool (*lapic_ipi_sender_t)(uint8_t apic_id, uint8_t delivery_mode, uint8_t vector);
+/* [1] "Figure 12-12. Interrupt Command Register (ICR)": delivery modes */
+#define LAPIC_DELIVERY_FIXED   0
+#define LAPIC_DELIVERY_LOWEST  1
+#define LAPIC_DELIVERY_SMI     2
+#define LAPIC_DELIVERY_NMI     4
+#define LAPIC_DELIVERY_INIT    5
+#define LAPIC_DELIVERY_STARTUP 6
 
-/* Registers how IPIs to other vCPUs are sent. Without one they are dropped. */
-void lapic_register_ipi_sender(lapic_ipi_sender_t sender);
+/* The most vCPUs in a guest: flat logical destinations address 8 local APICs. */
+#define LAPIC_MAX_VCPUS 8
+
+/* What every vCPU's VMM needs of each local APIC to route interrupts, in
+ * memory shared by the guest's VMMs. Each VMM writes only its own entry. */
+struct lapic_shared_vcpu {
+    uint32_t present;
+    uint32_t apic_id;
+    uint32_t ldr;
+    uint32_t dfr;
+};
+
+struct lapic_shared {
+    struct lapic_shared_vcpu vcpus[LAPIC_MAX_VCPUS];
+};
+
+/* Sends an interrupt to the vCPU at the given index of the shared table,
+ * which another VMM runs. Returns whether it was sent. */
+typedef bool (*lapic_ipi_sender_t)(size_t vcpu_index, uint8_t delivery_mode, uint8_t vector);
+
+/* Lets this vCPU, at `own_index` of `shared`, send interrupts to the guest's
+ * other vCPUs with `sender`. Without this the guest has one vCPU. */
+bool lapic_smp_init(struct lapic_shared *shared, size_t own_index, lapic_ipi_sender_t sender);
+
+/* Delivers to this vCPU an interrupt another vCPU sent with `sender`. */
+bool lapic_receive_ipi(uint8_t delivery_mode, uint8_t vector);
 
 #if APIC_VIRT_LEVEL < APIC_VIRT_LEVEL_APICV
 /* Inject a highest priority interrupt that is eligible to be delivered.

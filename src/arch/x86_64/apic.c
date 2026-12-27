@@ -57,6 +57,7 @@ char lapic_regs[LAPIC_REG_BLOCK_SIZE];
 
 extern uintptr_t guest_apicv_hva;
 extern struct ioapic_regs ioapic_regs;
+extern guest_t guest;
 
 /* Bookkeeping for the local APIC timer */
 // @billn revisit for multiple vcpus
@@ -71,6 +72,8 @@ struct lapic_state lapic_state;
 
 static bool inject_lapic_irq(size_t vcpu_id, uint8_t vector);
 static bool inject_ioapic_irq(int ioapic, int pin);
+static void inject_nmi(void);
+static bool nmi_pending;
 
 uint32_t lapic_read_reg(int offset)
 {
@@ -295,6 +298,12 @@ static void lapic_write_tpr(uint8_t tpr)
  * Assumes that the vCPU's architectural state allow injection! */
 void lapic_maintenance(void)
 {
+    if (nmi_pending) {
+        /* NMIs are not blocked by RFLAGS.IF, and go before interrupts. */
+        inject_nmi();
+        return;
+    }
+
     int vector = get_next_eligible_irq_vector();
     if (vector == -1) {
         /* no pending IRQ to inject */
@@ -511,78 +520,239 @@ static void lapic_write_init_count_reg(uint32_t data)
     }
 }
 
-static lapic_ipi_sender_t ipi_sender;
-
-void lapic_register_ipi_sender(lapic_ipi_sender_t sender)
+/* The guest's other vCPUs, each run by another VMM. */
+static struct lapic_shared *smp_shared;
+static size_t smp_own_index;
+static lapic_ipi_sender_t smp_sender;
+/* [1] "MP Initialization Protocol Algorithm": an AP waits for a Startup IPI after INIT. */
+static bool wait_for_sipi;
+bool lapic_smp_init(struct lapic_shared *shared, size_t own_index, lapic_ipi_sender_t sender)
 {
-    ipi_sender = sender;
+    if (own_index >= LAPIC_MAX_VCPUS || !sender) {
+        LOG_VMM_ERR("invalid vCPU index %lu or no IPI sender\n", own_index);
+        return false;
+    }
+    smp_shared = shared;
+    smp_own_index = own_index;
+    smp_sender = sender;
+
+    struct lapic_shared_vcpu *own = &smp_shared->vcpus[own_index];
+    own->apic_id = lapic_read_reg(REG_LAPIC_ID) >> 24;
+    own->ldr = lapic_read_reg(REG_LAPIC_LDR);
+    own->dfr = lapic_read_reg(REG_LAPIC_DFR);
+    __atomic_store_n(&own->present, 1, __ATOMIC_RELEASE);
+
+    /* An AP does not run until the guest starts it with INIT and Startup IPIs. */
+    wait_for_sipi = !guest.bsp;
+    return true;
+}
+
+static void smp_publish_logical_destination(void)
+{
+    if (smp_shared) {
+        struct lapic_shared_vcpu *own = &smp_shared->vcpus[smp_own_index];
+        __atomic_store_n(&own->ldr, lapic_read_reg(REG_LAPIC_LDR), __ATOMIC_RELEASE);
+        __atomic_store_n(&own->dfr, lapic_read_reg(REG_LAPIC_DFR), __ATOMIC_RELEASE);
+    }
+}
+
+/* [1] "12.6.2.2 Logical Destination Mode": whether a local APIC with this
+ * LDR and DFR accepts message destination address `mda`. */
+static bool logical_destination_matches(uint32_t ldr, uint32_t dfr, uint8_t mda)
+{
+    uint8_t logical_id = ldr >> 24;
+    if (((dfr >> 28) & 0xf) == 0xf) {
+        /* Flat model: a bit per local APIC; 0xFF is a broadcast. */
+        return (logical_id & mda) != 0;
+    }
+    /* Cluster model: cluster address in bits 7:4, 0xF to all clusters, and
+     * a bit per local APIC of the cluster in bits 3:0. */
+    uint8_t cluster = mda >> 4;
+    return (cluster == 0xf || cluster == (logical_id >> 4)) && (logical_id & mda & 0xf) != 0;
+}
+
+/* Returns a bit per vCPU index that the message is for. */
+static uint32_t ipi_targets(uint8_t shorthand, uint8_t dest_mode, uint8_t dest)
+{
+    size_t own = smp_shared ? smp_own_index : 0;
+    if (shorthand == 1) {
+        return BIT(own);
+    }
+    if (!smp_shared) {
+        /* One vCPU, with this local APIC's ID and logical destination. */
+        if (shorthand == 2) {
+            return BIT(0);
+        }
+        if (shorthand == 3) {
+            return 0;
+        }
+        if (dest_mode == 0) {
+            return (dest == 0xff || dest == lapic_read_reg(REG_LAPIC_ID) >> 24) ? BIT(0) : 0;
+        }
+        bool match = logical_destination_matches(lapic_read_reg(REG_LAPIC_LDR), lapic_read_reg(REG_LAPIC_DFR), dest);
+        return match ? BIT(0) : 0;
+    }
+
+    uint32_t targets = 0;
+    for (size_t i = 0; i < LAPIC_MAX_VCPUS; i++) {
+        struct lapic_shared_vcpu *vcpu = &smp_shared->vcpus[i];
+        if (!__atomic_load_n(&vcpu->present, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        bool match;
+        if (shorthand == 2) {
+            match = true;
+        } else if (shorthand == 3) {
+            match = i != own;
+        } else if (dest_mode == 0) {
+            /* [1] "12.6.2.1 Physical Destination Mode": 0xFF is a broadcast for xAPIC. */
+            match = dest == 0xff || dest == vcpu->apic_id;
+        } else {
+            match = logical_destination_matches(__atomic_load_n(&vcpu->ldr, __ATOMIC_ACQUIRE),
+                                                __atomic_load_n(&vcpu->dfr, __ATOMIC_ACQUIRE), dest);
+        }
+        if (match) {
+            targets |= BIT(i);
+        }
+    }
+    return targets;
+}
+
+/* [1] "Table 10-1. IA-32 and Intel 64 Processor States Following Power-up,
+ * Reset, or INIT": the local APIC is reset, except its APIC ID. */
+static void lapic_reset(void)
+{
+    uint32_t id = lapic_read_reg(REG_LAPIC_ID);
+    uint32_t rev = lapic_read_reg(REG_LAPIC_REV);
+    for (int offset = 0; offset < 0x400; offset += 0x10) {
+        lapic_write_reg(offset, 0);
+    }
+    lapic_write_reg(REG_LAPIC_ID, id);
+    lapic_write_reg(REG_LAPIC_REV, rev);
+    lapic_write_reg(REG_LAPIC_SVR, 0xff);
+    lapic_write_reg(REG_LAPIC_DFR, 0xffffffff);
+    /* [1] "Figure 12-8. Local Vector Table (LVT)": every LVT entry resets masked. */
+    lapic_write_reg(REG_LAPIC_TIMER, 0x10000);
+    lapic_write_reg(REG_LAPIC_CMCI, 0x10000);
+    lapic_write_reg(REG_LAPIC_LVT_LINT0, 0x10000);
+    lapic_write_reg(REG_LAPIC_LVT_LINT1, 0x10000);
+    lapic_write_reg(REG_LAPIC_LVT_ERR, 0x10000);
+    lapic_write_reg(REG_LAPIC_THERMAL, 0x10000);
+    lapic_write_reg(REG_LAPIC_PERF_MON_CNTER, 0x10000);
+    if (lapic_state.timeout_handle_valid) {
+        guest_time_cancel_timeout(lapic_state.timeout_handle);
+        lapic_state.timeout_handle_valid = false;
+    }
+    nmi_pending = false;
+    smp_publish_logical_destination();
+}
+
+static void inject_nmi(void)
+{
+    if (vcpu_exit_get_irq() & BIT(31)) {
+        /* Another event is being injected: the NMI follows it. */
+        nmi_pending = true;
+        vcpu_exit_update_ppvc(VMCS_PPVC_WAIT_IRQ_WINDOW);
+        return;
+    }
+    nmi_pending = false;
+    /* "Table 26-17. Format of the VM-Entry Interruption-Information Field": NMI is type 2, vector 2. */
+    vcpu_exit_inject_irq(2 | (2 << 8) | BIT(31));
+}
+
+/* Delivers an interrupt message to this vCPU's local APIC. */
+static bool lapic_deliver(uint8_t delivery_mode, uint8_t vector)
+{
+    switch (delivery_mode) {
+    case LAPIC_DELIVERY_FIXED:
+    case LAPIC_DELIVERY_LOWEST:
+        if (wait_for_sipi) {
+            /* [1] "A processor in wait-for-SIPI state ... ignores ... interrupts" */
+            return true;
+        }
+        return inject_lapic_irq(GUEST_BOOT_VCPU_ID, vector);
+    case LAPIC_DELIVERY_NMI:
+        if (!wait_for_sipi) {
+            inject_nmi();
+        }
+        return true;
+    case LAPIC_DELIVERY_INIT:
+        lapic_reset();
+        if (guest.bsp) {
+            /* The BSP leaves INIT at the reset vector, as at power-up. */
+            return guest_start_reset_state();
+        }
+        microkit_vcpu_x86_off();
+        wait_for_sipi = true;
+        return true;
+    case LAPIC_DELIVERY_STARTUP:
+        /* A Startup IPI is ignored unless the processor waits for one. */
+        if (!wait_for_sipi) {
+            return true;
+        }
+        wait_for_sipi = false;
+        return guest_start_sipi(vector);
+    default:
+        LOG_VMM_ERR("LAPIC cannot deliver delivery mode 0x%x\n", delivery_mode);
+        return false;
+    }
+}
+
+bool lapic_receive_ipi(uint8_t delivery_mode, uint8_t vector)
+{
+    return lapic_deliver(delivery_mode, vector);
 }
 
 static void lapic_write_icr_low(uint32_t data)
 {
+    /* [1] "12.6.1 Interrupt Command Register (ICR)": delivery is immediate
+     * here, so the delivery status (bit 12) always reads idle. */
+    data &= ~BIT(12);
     lapic_write_reg(REG_LAPIC_ICR_LOW, data);
 
-    /* [1] "12.6.1 Interrupt Command Register (ICR)"
-     * "The act of writing to the low doubleword of the ICR causes the IPI to be sent."
-     */
+    /* "The act of writing to the low doubleword of the ICR causes the IPI to be sent." */
     uint64_t icr = (uint64_t)data | (((uint64_t)lapic_read_reg(REG_LAPIC_ICR_HIGH)) << 32);
 
-    uint8_t delivery_mode = ((icr >> 8) & 0x7);
-    uint8_t dest_mode = ((icr >> 11) & 0x1); /* 0 = Physical, 1 = Logical */
-    uint8_t destination_short_hand = (icr >> 18) & 0x3;
+    uint8_t vector = icr & 0xff;
+    uint8_t delivery_mode = (icr >> 8) & 0x7;
+    uint8_t dest_mode = (icr >> 11) & 0x1; /* 0 = Physical, 1 = Logical */
+    bool level_assert = (icr >> 14) & 0x1;
+    bool level_triggered = (icr >> 15) & 0x1;
+    uint8_t shorthand = (icr >> 18) & 0x3;
+    uint8_t dest = (icr >> 56) & 0xff;
 
-    int target_vcpu = -1;
-    uint8_t own_apic_id = lapic_read_reg(REG_LAPIC_ID) >> 24;
-
-    if (destination_short_hand == 0) {
-        /* No shorthand: destination is determined by bits 56-63 */
-        uint8_t dest_field = (icr >> 56) & 0xff;
-
-        if (dest_mode == 0) {
-            /* Physical Mode: dest_field is the exact APIC ID */
-            if (dest_field == own_apic_id) {
-                target_vcpu = 0;
-            } else {
-                /* Another VMM runs that vCPU */
-                if (!ipi_sender || !ipi_sender(dest_field, delivery_mode, icr & 0xff)) {
-                    LOG_VMM_ERR("dropping IPI to APIC ID 0x%x, delivery mode 0x%x\n", dest_field, delivery_mode);
-                }
-                return;
-            }
-        } else {
-            /* Logical Mode: dest_field is a bitmask */
-            /* Assuming Flat Model, bit N corresponds to APIC ID N */
-            if (own_apic_id < 8 && (dest_field & BIT(own_apic_id))) {
-                target_vcpu = 0;
-            }
-        }
-    } else if (destination_short_hand == 3) {
-        LOG_VMM_ERR("unsupported All Excluding Self IPI mode\n");
+    if (delivery_mode == LAPIC_DELIVERY_INIT && !level_assert && level_triggered) {
+        /* INIT level de-assert, which no processor since the Pentium 4 acts on. */
         return;
-    } else {
-        /* Self (1) or All-including-self (2) IPI mode */
-        /* Since we only support 1 vCPU, it always targets vCPU 0 */
-        target_vcpu = 0;
     }
-
-    if (target_vcpu != 0) {
-        LOG_VMM_ERR("dropping IPI: unroutable destination field 0x%lx (mode: %s, shorthand: %u)\n", (icr >> 56) & 0xff,
-                    dest_mode ? "Logical" : "Physical", destination_short_hand);
+    if (delivery_mode == LAPIC_DELIVERY_SMI || delivery_mode == 3 || delivery_mode == 7) {
+        LOG_VMM_ERR("LAPIC cannot send delivery mode 0x%x\n", delivery_mode);
+        return;
+    }
+    if (shorthand == 1 && delivery_mode != LAPIC_DELIVERY_FIXED) {
+        /* [1] "Table 12-3. Valid Combinations for the Pentium 4 and Intel Xeon
+         * Processors' Local xAPIC Interrupt Command Register": only fixed
+         * interrupts go to self. */
+        LOG_VMM_ERR("invalid IPI to self with delivery mode 0x%x\n", delivery_mode);
         return;
     }
 
-    if (delivery_mode == 0) {
-        /* Fixed Delivery */
-        uint8_t vector = icr & 0xff;
-        if (!inject_lapic_irq(GUEST_BOOT_VCPU_ID, vector)) {
-            LOG_VMM_ERR("failed to send Fixed IPI\n");
+    uint32_t targets = ipi_targets(shorthand, dest_mode, dest);
+    if (delivery_mode == LAPIC_DELIVERY_LOWEST && targets) {
+        /* Which processor of the destination takes a lowest priority
+         * interrupt is model specific: here, the lowest index. */
+        targets &= -targets;
+    }
+
+    size_t own = smp_shared ? smp_own_index : 0;
+    for (size_t i = 0; i < LAPIC_MAX_VCPUS; i++) {
+        if (!(targets & BIT(i))) {
+            continue;
         }
-    } else if (delivery_mode == 4) {
-        LOG_VMM_ERR("NMI IPI delivery requested (not yet implemented)\n");
-    } else if (delivery_mode == 5) {
-        LOG_VMM_ERR("INIT IPI delivery requested (not yet implemented)\n");
-    } else {
-        LOG_VMM_ERR("LAPIC received request for unknown delivery mode 0x%x\n", delivery_mode);
+        bool sent = i == own ? lapic_deliver(delivery_mode, vector) : smp_sender(i, delivery_mode, vector);
+        if (!sent) {
+            LOG_VMM_ERR("dropped IPI to vCPU %lu, delivery mode 0x%x, vector 0x%x\n", i, delivery_mode, vector);
+        }
     }
 }
 
@@ -665,8 +835,6 @@ bool lapic_write_fault_handle(uint64_t offset, uint32_t data)
     case REG_LAPIC_ESR:
     case REG_LAPIC_TIMER:
     case REG_LAPIC_DCR:
-    case REG_LAPIC_DFR:
-    case REG_LAPIC_LDR:
     case REG_LAPIC_THERMAL:
     case REG_LAPIC_PERF_MON_CNTER:
     case REG_LAPIC_CMCI:
@@ -676,6 +844,16 @@ bool lapic_write_fault_handle(uint64_t offset, uint32_t data)
         lapic_write_reg(offset, data);
         break;
 
+    case REG_LAPIC_DFR:
+        /* [1] "Figure 12-14. Destination Format Register (DFR)": bits 27:0 read as ones. */
+        lapic_write_reg(offset, data | 0x0fffffff);
+        smp_publish_logical_destination();
+        break;
+    case REG_LAPIC_LDR:
+        /* [1] "Figure 12-13. Logical Destination Register (LDR)": bits 23:0 are reserved. */
+        lapic_write_reg(offset, data & 0xff000000);
+        smp_publish_logical_destination();
+        break;
     case REG_LAPIC_INIT_CNT: {
         lapic_write_init_count_reg(data);
         break;

@@ -35,6 +35,12 @@ struct guest_pci_init {
 typedef struct guest {
     uint64_t host_tsc_hz;
 
+    /* This vCPU: whether it is the bootstrap processor, and its local APIC ID. */
+    bool bsp;
+    uint8_t apic_id;
+    /* The number of vCPUs in the guest, each run by its own VMM. */
+    size_t num_vcpus;
+
     size_t guest_ram_regions_len;
     struct guest_ram_region guest_ram_regions[GUEST_MAX_RAM_REGIONS];
 } guest_t;
@@ -45,6 +51,9 @@ typedef struct arch_guest_init {
 
     /* This vCPU's local APIC ID. */
     uint8_t apic_id;
+
+    /* The number of vCPUs in the guest, each run by its own VMM. Zero means one. */
+    size_t num_vcpus;
 
     uint64_t host_tsc_hz;
 

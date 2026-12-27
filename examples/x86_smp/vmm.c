@@ -11,11 +11,12 @@
 #include <libvmm/arch/x86_64/apic.h>
 
 /*
- * One guest with two vCPUs, each run by its own VMM. Both VMMs are this
- * program: vmm0 runs the vCPU with APIC ID 0 and loads and starts the guest,
- * vmm1 runs the vCPU with APIC ID 1 once the guest starts it with INIT and
- * Startup IPIs. Both map the same guest RAM. IPIs between them go through a
- * queue in shared memory and a notification.
+ * One guest with NUM_VCPUS vCPUs, each run by its own VMM. Every VMM is this
+ * program: vmmN runs the vCPU with APIC ID N. vmm0 loads the guest and starts
+ * its BSP once every VMM is ready; the others wait for the guest to start
+ * their vCPU with INIT and Startup IPIs. All map the same guest RAM.
+ * Interrupts between vCPUs go through a queue in shared memory for each pair
+ * of VMMs, and a notification.
  */
 
 #define GUEST_RAM_SIZE 0x1000000
@@ -37,74 +38,98 @@
 #define COM1_IO_PORT_ADDR 0x3f8
 #define COM1_IO_PORT_SIZE 8
 
-#define IPI_CH 2
+#ifndef NUM_VCPUS
+#define NUM_VCPUS 2
+#endif
 
-#define ICR_DELIVERY_INIT    5
-#define ICR_DELIVERY_STARTUP 6
+/* vmmN's channel to vmmM is PEER_CH_BASE + M. */
+#define PEER_CH_BASE 10
 
 #define IPI_QUEUE_LEN 32
 
 struct ipi {
-    uint8_t apic_id;
     uint8_t delivery_mode;
     uint8_t vector;
 };
 
-/* Written by vmm0 only, read by vmm1 only. */
+/* Written by one VMM, read by one other. */
 struct ipi_queue {
     uint32_t head;
     uint32_t tail;
     struct ipi ipis[IPI_QUEUE_LEN];
 };
 
+struct smp_shared {
+    struct lapic_shared lapic;
+    /* queues[from][to] */
+    struct ipi_queue queues[NUM_VCPUS][NUM_VCPUS];
+};
+
 extern char guest_bsp_start[], guest_bsp_end[];
 extern char guest_ap_start[], guest_ap_end[];
 
 uintptr_t guest_ram_vaddr;
-uintptr_t ipi_queue_vaddr;
+uintptr_t smp_shared_vaddr;
 seL4_BootInfoHeader *tsc_bootinfo_vaddr;
 
-static uint8_t apic_id;
-static bool waiting_for_sipi;
-static bool started;
+static size_t vcpu_index;
+static bool bsp_started;
 
-static bool send_ipi(uint8_t dest, uint8_t delivery_mode, uint8_t vector)
+static uint64_t set_up_bsp_paging(void);
+
+static struct smp_shared *smp(void)
 {
-    struct ipi_queue *queue = (struct ipi_queue *)ipi_queue_vaddr;
+    return (struct smp_shared *)smp_shared_vaddr;
+}
+
+static bool send_ipi(size_t dest, uint8_t delivery_mode, uint8_t vector)
+{
+    if (dest >= NUM_VCPUS) {
+        return false;
+    }
+    struct ipi_queue *queue = &smp()->queues[vcpu_index][dest];
     uint32_t tail = queue->tail;
     if (tail - __atomic_load_n(&queue->head, __ATOMIC_ACQUIRE) == IPI_QUEUE_LEN) {
         return false;
     }
-    queue->ipis[tail % IPI_QUEUE_LEN] = (struct ipi) { dest, delivery_mode, vector };
+    queue->ipis[tail % IPI_QUEUE_LEN] = (struct ipi) { delivery_mode, vector };
     __atomic_store_n(&queue->tail, tail + 1, __ATOMIC_RELEASE);
-    microkit_notify(IPI_CH);
+    microkit_notify(PEER_CH_BASE + dest);
     return true;
 }
 
-static void receive_ipis(void)
+static void receive_ipis(size_t from)
 {
-    struct ipi_queue *queue = (struct ipi_queue *)ipi_queue_vaddr;
+    struct ipi_queue *queue = &smp()->queues[from][vcpu_index];
     uint32_t head = queue->head;
     while (head != __atomic_load_n(&queue->tail, __ATOMIC_ACQUIRE)) {
         struct ipi ipi = queue->ipis[head % IPI_QUEUE_LEN];
         head++;
         __atomic_store_n(&queue->head, head, __ATOMIC_RELEASE);
-        if (ipi.apic_id != apic_id) {
-            continue;
-        }
-        if (ipi.delivery_mode == ICR_DELIVERY_INIT) {
-            LOG_VMM("INIT IPI: waiting for a Startup IPI\n");
-            waiting_for_sipi = true;
-        } else if (ipi.delivery_mode == ICR_DELIVERY_STARTUP) {
-            /* A Startup IPI is ignored unless the CPU is waiting for one. */
-            if (waiting_for_sipi && !started) {
-                waiting_for_sipi = false;
-                started = guest_start_sipi(ipi.vector);
-            }
-        } else {
-            LOG_VMM_ERR("IPI delivery mode 0x%x not supported\n", ipi.delivery_mode);
+        if (!lapic_receive_ipi(ipi.delivery_mode, ipi.vector)) {
+            LOG_VMM_ERR("failed to take an IPI from vCPU %lu, delivery mode 0x%x\n", from, ipi.delivery_mode);
         }
     }
+}
+
+static bool all_vcpus_present(void)
+{
+    for (size_t i = 0; i < NUM_VCPUS; i++) {
+        if (!__atomic_load_n(&smp()->lapic.vcpus[i].present, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void start_bsp(void)
+{
+    memcpy((void *)(guest_ram_vaddr + GUEST_BSP_GPA), guest_bsp_start, guest_bsp_end - guest_bsp_start);
+    memcpy((void *)(guest_ram_vaddr + GUEST_AP_GPA), guest_ap_start, guest_ap_end - guest_ap_start);
+    uint64_t gdt_limit = set_up_bsp_paging();
+
+    seL4_VCPUContext regs = { 0 };
+    bsp_started = guest_start_long_mode(GUEST_BSP_GPA, GUEST_PML4_GPA, GUEST_GDT_GPA, gdt_limit, &regs);
 }
 
 /* Identity maps the guest's first GiB and the GiB holding the local APIC
@@ -134,12 +159,13 @@ static uint64_t set_up_bsp_paging(void)
 
 void init(void)
 {
-    bool bsp = microkit_name[3] == '0';
-    apic_id = bsp ? 0 : 1;
-    LOG_VMM("starting \"%s\", APIC ID %u\n", microkit_name, apic_id);
+    vcpu_index = microkit_name[3] - '0';
+    bool bsp = vcpu_index == 0;
+    LOG_VMM("starting \"%s\", APIC ID %lu\n", microkit_name, vcpu_index);
 
     arch_guest_init_t args = { .bsp = bsp, /* vmm0 runs the bootstrap processor */
-                               .apic_id = apic_id,
+                               .apic_id = vcpu_index,
+                               .num_vcpus = NUM_VCPUS,
                                .host_tsc_hz = tsc_hz_from_bootinfo(tsc_bootinfo_vaddr),
                                .pci_init.mmio_aperature_size = 0, /* Disable the virtual PCI bus */
                                .num_guest_ram_regions = 1,
@@ -150,29 +176,32 @@ void init(void)
         return;
     }
 
-    if (!bsp) {
-        /* This vCPU starts when the guest sends it a Startup IPI. */
+    if (!lapic_smp_init(&smp()->lapic, vcpu_index, send_ipi)) {
+        LOG_VMM_ERR("Failed to initialise SMP\n");
         return;
     }
 
-    lapic_register_ipi_sender(send_ipi);
-
-    memcpy((void *)(guest_ram_vaddr + GUEST_BSP_GPA), guest_bsp_start, guest_bsp_end - guest_bsp_start);
-    memcpy((void *)(guest_ram_vaddr + GUEST_AP_GPA), guest_ap_start, guest_ap_end - guest_ap_start);
-    uint64_t gdt_limit = set_up_bsp_paging();
+    if (!bsp) {
+        /* Tell vmm0 this vCPU exists. It starts when the guest sends it a Startup IPI. */
+        microkit_notify(PEER_CH_BASE + 0);
+        return;
+    }
 
     microkit_vcpu_x86_enable_ioport(GUEST_BOOT_VCPU_ID, COM1_IO_PORT_ID, COM1_IO_PORT_ADDR, COM1_IO_PORT_SIZE);
-
-    seL4_VCPUContext regs = { 0 };
-    started = guest_start_long_mode(GUEST_BSP_GPA, GUEST_PML4_GPA, GUEST_GDT_GPA, gdt_limit, &regs);
+    if (all_vcpus_present()) {
+        start_bsp();
+    }
 }
 
 void notified(microkit_channel ch)
 {
-    if (ch == IPI_CH && apic_id != 0) {
-        receive_ipis();
+    if (ch >= PEER_CH_BASE && ch < PEER_CH_BASE + NUM_VCPUS && ch != PEER_CH_BASE + vcpu_index) {
+        receive_ipis(ch - PEER_CH_BASE);
     } else {
         LOG_VMM_ERR("Unexpected channel, ch: 0x%x\n", ch);
+    }
+    if (vcpu_index == 0 && !bsp_started && all_vcpus_present()) {
+        start_bsp();
     }
 }
 

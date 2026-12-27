@@ -32,6 +32,9 @@ bool guest_init(arch_guest_init_t init_args)
         return false;
     }
     guest.host_tsc_hz = init_args.host_tsc_hz;
+    guest.bsp = init_args.bsp;
+    guest.apic_id = init_args.apic_id;
+    guest.num_vcpus = init_args.num_vcpus ? init_args.num_vcpus : 1;
 
     if (init_args.num_guest_ram_regions == 0) {
         LOG_VMM_ERR("number of guest RAM regions must be greater than zero\n");
