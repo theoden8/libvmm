@@ -25,6 +25,17 @@ static const char brand_string[CPUID_BRAND_STR_LEN] = "Trustworthy Systems CPU";
 
 extern guest_t guest;
 
+/* The guest's vCPUs are the cores of one package, a thread each. Returns
+ * how many bits of the APIC ID number them. */
+static uint32_t core_id_bits(void)
+{
+    uint32_t bits = 0;
+    while ((1ul << bits) < guest.num_vcpus) {
+        bits++;
+    }
+    return bits;
+}
+
 bool initialise_cpuid(void)
 {
     /* Same idea as vcpu.c, we need to check that all CPU features advertised to the guest are
@@ -113,6 +124,15 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
         vctx->ecx = CPUID_1H_X64_ECX;
         vctx->edx = CPUID_1H_X64_EDX;
 
+        /* "Bits 31-24: Initial APIC ID" */
+        vctx->ebx |= (uint32_t)guest.apic_id << 24;
+        if (guest.num_vcpus > 1) {
+            /* "Bits 23-16: Maximum number of addressable IDs for logical
+             * processors in this physical package", valid when HTT is set. */
+            vctx->ebx |= (1u << core_id_bits()) << 16;
+            vctx->edx |= CPUID_1H_EDX_HTT;
+        }
+
         /* "A value of 1 indicates that the OS has set CR4.OSXSAVE[bit 18]
          * to enable XSETBV/XGETBV instructions to access XCR0 and to support
          * processor extended state management using XSAVE/XRSTOR." */
@@ -124,12 +144,28 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
     }
 
     case 0x2: /* "Cache and TLB Information" */
-
-    case 0x4: /* "Deterministic Cache Parameters" */
         /* Passthrough host's values */
         cpuid(vctx->eax, vctx->ecx, (uint32_t *)&vctx->eax, (uint32_t *)&vctx->ebx, (uint32_t *)&vctx->ecx,
               (uint32_t *)&vctx->edx);
         break;
+
+    case 0x4: { /* "Deterministic Cache Parameters" */
+        /* Passthrough host's caches, with the guest's topology. */
+        cpuid(vctx->eax, vctx->ecx, (uint32_t *)&vctx->eax, (uint32_t *)&vctx->ebx, (uint32_t *)&vctx->ecx,
+              (uint32_t *)&vctx->edx);
+        if ((vctx->eax & 0x1f) != 0) {
+            uint32_t cores = 1u << core_id_bits();
+            uint32_t cache_level = (vctx->eax >> 5) & 0x7;
+            /* "Bits 25-14: Maximum number of addressable IDs for logical processors
+             * sharing this cache", minus one: the last level is shared by every core.
+             * "Bits 31-26: Maximum number of addressable IDs for processor cores in
+             * the physical package", minus one. */
+            uint32_t sharing = cache_level >= 3 ? cores : 1;
+            vctx->eax &= 0x3fff;
+            vctx->eax |= ((sharing - 1) << 14) | ((cores - 1) << 26);
+        }
+        break;
+    }
 
     case 0x7: /* "Structured Extended Feature Flags Enumeration" */
         if (vctx->ecx == 0) {
@@ -142,13 +178,31 @@ bool emulate_cpuid(seL4_VCPUContext *vctx)
         vctx->edx = 0;
         break;
 
-    case 0xb: /* "Extended Topology Enumeration Leaf" */
-        // @billn revisit for multiple VCPUs
-        vctx->eax = 0;
-        vctx->ebx = 0;
-        vctx->ecx = vctx->ecx;
-        vctx->edx = 0; // x2apic id, though we don't use x2apic
+    case 0xb: { /* "Extended Topology Enumeration Leaf" */
+        /* A thread per core, and every vCPU a core of one package. */
+        uint32_t level = vctx->ecx & 0xff;
+        if (level == 0) {
+            /* SMT: one logical processor per core. */
+            vctx->eax = 0;
+            vctx->ebx = 1;
+            vctx->ecx = level | (1 << 8);
+        } else if (level == 1) {
+            /* Core: "Bits 04-00: The number of bits that the x2APIC ID must be
+             * shifted to the right to address instances of the next higher-scoped domain." */
+            vctx->eax = core_id_bits();
+            vctx->ebx = guest.num_vcpus;
+            vctx->ecx = level | (2 << 8);
+        } else {
+            /* "If an input value n in ECX returns the invalid level-type of 0 in
+             * ECX[15:8], other input values with ECX > n also return 0 in ECX[15:8]." */
+            vctx->eax = 0;
+            vctx->ebx = 0;
+            vctx->ecx = level;
+        }
+        /* "Bits 31-00: x2APIC ID the current logical processor." */
+        vctx->edx = guest.apic_id;
         break;
+    }
 
     case 0xd: { /* "Processor Extended State Enumeration" */
         uint32_t ecx = vctx->ecx;

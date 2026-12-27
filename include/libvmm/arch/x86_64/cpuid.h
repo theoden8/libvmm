@@ -68,6 +68,7 @@
 #define CPUID_1H_EDX_SSE1 BIT(25)
 #define CPUID_1H_EDX_SSE2 BIT(26)
 #define CPUID_1H_EDX_SELF_SNOOP BIT(27)
+#define CPUID_1H_EDX_HTT BIT(28) // HTT: Max APIC IDs reserved field is valid
 
 /* [1] Table 3-8. Information Returned by CPUID Instruction */
 #define CPUID_7H_EAX_MAX_SUBLEAF 0

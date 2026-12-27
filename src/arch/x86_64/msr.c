@@ -54,11 +54,12 @@ bool initialise_msrs(bool bsp)
         /* Figure 11-5. IA32_APIC_BASE MSR (APIC_BASE_MSR in P6 Family)
          * Is a boot strap processor. */
         apic_base_msr_mask = BIT(8);
+    }
 
-        if (!initialise_mtrr()) {
-            LOG_VMM_ERR("Failed to initialise MTRR\n");
-            return false;
-        }
+    /* MTRRs are per processor, and firmware sets them up the same on every one. */
+    if (!initialise_mtrr()) {
+        LOG_VMM_ERR("Failed to initialise MTRR\n");
+        return false;
     }
 
     msrs_initialised = true;

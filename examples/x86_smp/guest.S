@@ -17,6 +17,7 @@
 #define GUEST_AP_VECTOR 0x09 /* The AP starts at 0x9000 */
 #define MARKER_GPA      0x7000
 #define COUNTER_GPA     0x7004
+#define AP_CPUID_ID_GPA 0x7008 /* The AP's initial APIC ID, from CPUID */
 #define STACK_TOP_GPA   0x7000
 #define MARKER          0xa9a9a9a9
 
@@ -110,6 +111,17 @@ guest_bsp_start:
     lea msg_ap_up(%rip), %rsi
     call puts
 
+    /* Each CPU's CPUID leaf 1 reports its own initial APIC ID. */
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    test %ebx, %ebx
+    jnz fail_cpuid
+    cmpl $AP_APIC_ID, AP_CPUID_ID_GPA
+    jne fail_cpuid
+    lea msg_cpuid(%rip), %rsi
+    call puts
+
     /* Print the AP's counter five times, each time once it has moved */
     mov $5, %r12d
 3:  mov COUNTER_GPA, %r14d
@@ -138,6 +150,9 @@ fail_not_started:
     jmp finish
 fail_stopped:
     lea msg_fail_stopped(%rip), %rsi
+    jmp finish
+fail_cpuid:
+    lea msg_fail_cpuid(%rip), %rsi
 finish:
     call puts
 5:  pause
@@ -180,11 +195,13 @@ puthex:
 msg_hello:   .asciz "GUEST|BSP: running, sending INIT and Startup IPIs to APIC ID 1\r\n"
 msg_sent:    .asciz "GUEST|BSP: IPIs sent, waiting for the AP\r\n"
 msg_ap_up:   .asciz "GUEST|BSP: AP is up\r\n"
+msg_cpuid:   .asciz "GUEST|BSP: CPUID gives APIC ID 0 on the BSP and 1 on the AP\r\n"
 msg_count:   .asciz "GUEST|BSP: AP counter 0x"
 msg_newline: .asciz "\r\n"
 msg_pass:    .asciz "GUEST|RESULT: PASS, both CPUs ran\r\n"
 msg_fail_not_started: .asciz "GUEST|RESULT: FAIL, the AP never ran\r\n"
 msg_fail_stopped:     .asciz "GUEST|RESULT: FAIL, the AP stopped running\r\n"
+msg_fail_cpuid:       .asciz "GUEST|RESULT: FAIL, CPUID gives the wrong APIC ID\r\n"
 hex_digits:  .ascii "0123456789abcdef"
 guest_bsp_end:
 
@@ -193,6 +210,10 @@ guest_ap_start:
     cli
     xor %ax, %ax
     mov %ax, %ds
+    mov $1, %eax
+    cpuid
+    shr $24, %ebx
+    mov %ebx, AP_CPUID_ID_GPA
     movl $MARKER, MARKER_GPA
 1:  incl COUNTER_GPA
     AP_EXIT
