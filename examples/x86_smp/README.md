@@ -11,7 +11,9 @@ guest's BSP starts its AP with INIT and Startup IPIs, and the AP enters long
 mode as Linux's trampoline does, then prints a line through COM1 and reads
 the I/O APIC, both of which only vmm0 has. The BSP checks that CPUID gives
 each CPU its own APIC ID and that the AP read the same I/O APIC version, and
-prints the AP's counter as it moves. It then sends the running AP fixed IPIs
+prints the AP's counter as it moves. It checks that each CPU kept its own
+IA32_KERNEL_GS_BASE, XMM0 and CR2, which the guest writes without VM exits.
+It then sends the running AP fixed IPIs
 by physical ID, by logical ID and to all but itself, an NMI, and INIT and
 Startup IPIs again, and checks each arrives. Then one result line:
 
@@ -21,6 +23,14 @@ GUEST|RESULT: PASS, both CPUs ran
 
 A FAIL line says which check failed. No result line means the BSP never
 finished.
+
+With the uni-core kernel (`MICROKIT_CONFIG=debug`), the CR2 check fails:
+seL4 does not keep a vCPU's CR2, which the VMCS does not hold, when it
+switches between vCPUs on one core. A page fault on one vCPU can then be
+handled at the other's fault address; Linux with 2 vCPUs had user processes
+segfault under load because of it. With a multi-core kernel
+(`MICROKIT_CONFIG=smp-debug`), each VMM runs on a core of its own, so no
+two vCPUs share a CR2, and the test passes.
 
 `GUEST_FLAGS="-DBSP_EXITS -DAP_EXITS"` adds a CPUID, which always traps to
 the VMM, to each CPU's busy loop. Without it, the result depends on seL4
@@ -50,8 +60,8 @@ make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk \
 ```
 
 Linux should report `smp: Brought up 1 node, 4 CPUs` and reach the login
-prompt. Under patched Bochs it did with 1, 2 and 4 vCPUs. One of two runs
-with 2 vCPUs had a user process segfault on CPU 1 during boot.
+prompt. Under patched Bochs with the uni-core kernel it did with 1, 2 and 4
+vCPUs, but see the CR2 problem above.
 
 ## Running with KVM
 
@@ -66,13 +76,17 @@ make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk \
 ## Running with Bochs
 
 Without KVM, Bochs emulates VT-x. It must be built with VMX and, for the
-default build to pass, with `bochs-vmentry-interrupt-mask.patch`. The patch
-is against Bochs 3.0 and applies to its master as of December 2026:
+default build to pass, with `bochs-vmentry-interrupt-mask.patch`. For a
+multi-core kernel, it also needs `--enable-smp` and
+`bochs-init-sipi-order.patch`: seL4 sends a Startup IPI straight after an
+INIT, and Bochs drops it because it has not yet acted on the INIT. The
+patches are against Bochs 3.0 and apply to its master as of December 2026:
 
 ```sh
 patch -p1 < /path/to/libvmm/examples/x86_smp/bochs-vmentry-interrupt-mask.patch
+patch -p1 < /path/to/libvmm/examples/x86_smp/bochs-init-sipi-order.patch
 cd bochs
-./configure --enable-x86-64 --enable-vmx=2 --enable-avx --enable-pci --with-nogui
+./configure --enable-x86-64 --enable-vmx=2 --enable-avx --enable-pci --enable-smp --with-nogui
 make && make install
 ```
 
@@ -94,7 +108,7 @@ EOF
 grub-mkrescue -o boot.iso iso
 cat > bochsrc <<EOF
 megs: 2048
-cpu: model=corei7_skylake_x, count=1, ips=200000000, reset_on_triple_fault=0
+cpu: model=corei7_skylake_x, count=2, ips=200000000, reset_on_triple_fault=0
 display_library: nogui
 ata0-master: type=cdrom, path=boot.iso, status=inserted
 boot: cdrom
@@ -104,4 +118,6 @@ EOF
 bochs -q -f bochsrc
 ```
 
-The guest's output goes to `serial.log` and takes a few minutes to appear.
+`count` is the number of cores: 1 for the uni-core kernel, and at least
+`NUM_VCPUS` for a multi-core one. The guest's output goes to `serial.log`
+and takes a few minutes to appear.

@@ -27,6 +27,22 @@
 #define AP_NMIS_GPA     0x7010 /* NMIs the AP took */
 #define AP_STARTS_GPA   0x7014 /* Times the AP started */
 #define AP_IOAPIC_VER_GPA 0x7018 /* The I/O APIC version the AP read */
+#define AP_KGS_GPA      0x701c /* The AP's IA32_KERNEL_GS_BASE, as it last read it */
+#define AP_XMM_GPA      0x7020 /* The AP's XMM0, as it last read it */
+#define AP_CR2_GPA      0x7024 /* The AP's CR2, as it last read it */
+
+/* Each CPU's own IA32_KERNEL_GS_BASE. */
+#define MSR_KERNEL_GS_BASE 0xc0000102
+#define BSP_KGS 0x42530000
+#define AP_KGS  0x41500000
+
+/* Each CPU's own XMM0. */
+#define BSP_XMM 0x42535858
+#define AP_XMM  0x41505858
+
+/* Each CPU's own CR2, the address of its last page fault. */
+#define BSP_CR2 0x42530002
+#define AP_CR2  0x41500002
 #define STACK_TOP_GPA   0x7000
 #define AP_STACK_GPA    0x6000
 #define AP_IDT_GPA      0xa000 /* 256 gates of 16 bytes */
@@ -135,6 +151,15 @@ guest_bsp_start:
     lea msg_hello(%rip), %rsi
     call puts
 
+    mov $MSR_KERNEL_GS_BASE, %ecx
+    mov $BSP_KGS, %eax
+    xor %edx, %edx
+    wrmsr
+    mov $BSP_XMM, %eax
+    movd %eax, %xmm0
+    mov $BSP_CR2, %eax
+    mov %rax, %cr2
+
     /* INIT to the AP */
     mov $(AP_APIC_ID << 24), %eax
     mov $LAPIC_ICR_HIGH, %edi
@@ -213,6 +238,35 @@ guest_bsp_start:
     dec %r12d
     jnz 3b
 
+    /* Each CPU keeps the IA32_KERNEL_GS_BASE it wrote, though the guest
+     * writes it without a VM exit and the CPUs share one core. */
+    mov $MSR_KERNEL_GS_BASE, %ecx
+    rdmsr
+    cmp $BSP_KGS, %eax
+    jne fail_kernel_gs
+    cmpl $AP_KGS, AP_KGS_GPA
+    jne fail_kernel_gs
+    lea msg_kernel_gs(%rip), %rsi
+    call puts
+
+    /* Each CPU keeps the XMM0 it loaded. */
+    movd %xmm0, %eax
+    cmp $BSP_XMM, %eax
+    jne fail_xmm
+    cmpl $AP_XMM, AP_XMM_GPA
+    jne fail_xmm
+    lea msg_xmm(%rip), %rsi
+    call puts
+
+    /* Each CPU keeps the CR2 it wrote. */
+    mov %cr2, %rax
+    cmp $BSP_CR2, %rax
+    jne fail_cr2
+    cmpl $AP_CR2, AP_CR2_GPA
+    jne fail_cr2
+    lea msg_cr2(%rip), %rsi
+    call puts
+
     /* Fixed IPIs to the running AP: by physical ID, by logical ID, and to all but self. */
     send_ipi (AP_APIC_ID << 24), (ICR_FIXED | IPI_VECTOR)
     expect_count AP_IPIS_GPA, 1, fail_ipi
@@ -257,6 +311,15 @@ fail_restart:
     jmp finish
 fail_ioapic:
     lea msg_fail_ioapic(%rip), %rsi
+    jmp finish
+fail_kernel_gs:
+    lea msg_fail_kernel_gs(%rip), %rsi
+    jmp finish
+fail_xmm:
+    lea msg_fail_xmm(%rip), %rsi
+    jmp finish
+fail_cr2:
+    lea msg_fail_cr2(%rip), %rsi
 finish:
     call puts
 5:  pause
@@ -303,6 +366,9 @@ msg_cpuid:   .asciz "GUEST|BSP: CPUID gives APIC ID 0 on the BSP and 1 on the AP
 msg_ioapic:  .asciz "GUEST|BSP: AP read the same I/O APIC version as the BSP\r\n"
 msg_ipis:    .asciz "GUEST|BSP: AP took fixed IPIs by physical ID, logical ID and all-but-self\r\n"
 msg_nmi:     .asciz "GUEST|BSP: AP took an NMI\r\n"
+msg_kernel_gs: .asciz "GUEST|BSP: each CPU kept its own IA32_KERNEL_GS_BASE\r\n"
+msg_xmm:     .asciz "GUEST|BSP: each CPU kept its own XMM0\r\n"
+msg_cr2:     .asciz "GUEST|BSP: each CPU kept its own CR2\r\n"
 msg_restart: .asciz "GUEST|BSP: INIT and Startup IPIs restarted the AP\r\n"
 msg_count:   .asciz "GUEST|BSP: AP counter 0x"
 msg_newline: .asciz "\r\n"
@@ -313,6 +379,9 @@ msg_fail_cpuid:       .asciz "GUEST|RESULT: FAIL, CPUID gives the wrong APIC ID\
 msg_fail_ipi:         .asciz "GUEST|RESULT: FAIL, the AP missed a fixed IPI\r\n"
 msg_fail_nmi:         .asciz "GUEST|RESULT: FAIL, the AP missed an NMI\r\n"
 msg_fail_ioapic:      .asciz "GUEST|RESULT: FAIL, the AP read another I/O APIC version\r\n"
+msg_fail_kernel_gs:   .asciz "GUEST|RESULT: FAIL, a CPU saw the other's IA32_KERNEL_GS_BASE\r\n"
+msg_fail_xmm:         .asciz "GUEST|RESULT: FAIL, a CPU saw the other's XMM0\r\n"
+msg_fail_cr2:         .asciz "GUEST|RESULT: FAIL, a CPU saw the other's CR2\r\n"
 msg_fail_restart:     .asciz "GUEST|RESULT: FAIL, INIT and Startup IPIs did not restart the AP\r\n"
 hex_digits:  .ascii "0123456789abcdef"
 guest_bsp_end:
@@ -341,9 +410,10 @@ ap_protected:
     mov %ax, %es
     mov %ax, %ss
 
-    /* Into long mode: PAE, the BSP's page tables, EFER.LME, then paging. */
+    /* Into long mode: PAE (and OSFXSR for SSE), the BSP's page tables,
+     * EFER.LME, then paging. */
     mov %cr4, %eax
-    or $(1 << 5), %eax
+    or $((1 << 5) | (1 << 9)), %eax
     mov %eax, %cr4
     mov $PML4_GPA, %eax
     mov %eax, %cr3
@@ -403,8 +473,24 @@ ap_long:
     mov %eax, AP_IOAPIC_VER_GPA
 5:
 
+    mov $MSR_KERNEL_GS_BASE, %ecx
+    mov $AP_KGS, %eax
+    xor %edx, %edx
+    wrmsr
+    mov $AP_XMM, %eax
+    movd %eax, %xmm0
+    mov $AP_CR2, %eax
+    mov %rax, %cr2
+
     movl $MARKER, MARKER_GPA
 1:  incl COUNTER_GPA
+    mov $MSR_KERNEL_GS_BASE, %ecx
+    rdmsr
+    mov %eax, AP_KGS_GPA
+    movd %xmm0, %eax
+    mov %eax, AP_XMM_GPA
+    mov %cr2, %rax
+    mov %eax, AP_CR2_GPA
     AP_EXIT
     jmp 1b
 
