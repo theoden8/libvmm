@@ -61,7 +61,10 @@ make MICROKIT_BOARD=x86_64_generic_vtx MICROKIT_SDK=/path/to/sdk \
 
 Linux should report `smp: Brought up 1 node, 4 CPUs` and reach the login
 prompt. Under patched Bochs with the uni-core kernel it did with 1, 2 and 4
-vCPUs, but see the CR2 problem above.
+vCPUs, but see the CR2 problem above. With the multi-core kernel under
+Bochs, Linux panics in its entry code once Bochs has two cores, even with
+one vCPU and so one VMM; with one core it does not. Whether Bochs or seL4 is
+at fault is not known yet.
 
 ## Running with KVM
 
